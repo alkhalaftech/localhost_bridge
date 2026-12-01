@@ -116,6 +116,10 @@
   line is padded past any length is never cut mid-body and its
   kept-alive connection is never cut for silence; the scanner keeps
   fixed-size state per connection and buffers no header text.
+  Each cut is counted in `BridgeCounters.headerDeadlineCuts` (new,
+  additive) and reported by one throttled `network` warning line - a
+  connection that closes on its own or is closed by the server for any
+  other reason is never counted.
   On the TLS transport the deadline rides inside the delivered socket,
   which stays a `SecureSocket`: a handler reads `requestedUri.scheme`
   as `https`. On Dart 3.8.0 the parser refuses a `Transfer-Encoding`

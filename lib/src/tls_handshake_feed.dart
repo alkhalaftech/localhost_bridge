@@ -102,6 +102,9 @@ class TlsHandshakeFeed extends Stream<Socket> implements ServerSocket {
   final int Function() _openConnectionTotal;
   final int Function() _inFlightHandshakesTotal;
   final void Function() _onCut;
+  // قطع موعد الترويسات داخل المحوّل المسلَّم: عدّاد مستقل عن قطع
+  // المصافحة (tlsSocketsCut لا يعدّ إلا ما قبل التسليم)
+  final void Function()? _onHeaderCut;
   final void Function() _onDelivered;
   final void Function(int inFlightNow, int cap) _onOverHandshakeCap;
   final void Function(int openNow, int cap) _onOverConnectionCap;
@@ -139,6 +142,7 @@ class TlsHandshakeFeed extends Stream<Socket> implements ServerSocket {
     required void Function() onDelivered,
     required void Function(int inFlightNow, int cap) onOverHandshakeCap,
     required void Function(int openNow, int cap) onOverConnectionCap,
+    void Function()? onHeaderCut,
   }) : _raw = raw,
        _context = context,
        _handshakeTimeout = handshakeTimeout,
@@ -150,7 +154,8 @@ class TlsHandshakeFeed extends Stream<Socket> implements ServerSocket {
        _onCut = onCut,
        _onDelivered = onDelivered,
        _onOverHandshakeCap = onOverHandshakeCap,
-       _onOverConnectionCap = onOverConnectionCap {
+       _onOverConnectionCap = onOverConnectionCap,
+       _onHeaderCut = onHeaderCut {
     _raw.listen(_onAccepted, onError: (Object error) => _out.addError(error));
   }
 
@@ -330,7 +335,11 @@ class TlsHandshakeFeed extends Stream<Socket> implements ServerSocket {
           // الساعة تُسلَّح عند التسليم حصراً والمصافحة قبلها ساعة
           // _handshakeTimeout كما هي — والمسلَّم يبقى SecureSocket
           // حقيقياً بلا غلاف ثانٍ فيقرأ HttpServer مخططه من شكله الأصلي
-          _RawSecureAdapter(secure, headerTimeout: _headerTimeout),
+          _RawSecureAdapter(
+            secure,
+            headerTimeout: _headerTimeout,
+            onHeaderCut: _onHeaderCut,
+          ),
         );
       },
       onError: (Object _) {
@@ -430,7 +439,12 @@ class _PreArm {
 /// above: a wrapper would hide the `SecureSocket` shape from
 /// `HttpServer.listenOn`'s `is SecureSocket` reads.
 class _RawSecureAdapter implements SecureSocket {
-  _RawSecureAdapter(this.raw, {this.headerTimeout}) : _rp = raw.remotePort {
+  _RawSecureAdapter(
+    this.raw, {
+    this.headerTimeout,
+    void Function()? onHeaderCut,
+  }) : _rp = raw.remotePort,
+       _onHeaderCut = onHeaderCut {
     _out = StreamController<Uint8List>(
       sync: true,
       onListen: () {
@@ -480,9 +494,13 @@ class _RawSecureAdapter implements SecureSocket {
                 // الخام ميت أصلاً: لا شيء يبلغ السلك
               }
               if (!_out.isClosed) _out.close();
+              // العدّ للمالك: القطع صامت على السلك لا في العدّادات
+              _onHeaderCut?.call();
             },
           );
   }
+
+  final void Function()? _onHeaderCut;
 
   final RawSecureSocket raw;
 

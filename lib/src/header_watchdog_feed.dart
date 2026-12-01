@@ -35,15 +35,22 @@ import 'dart:typed_data' show Uint8List;
 /// by its own hand in `stop` and in the orphan path.
 class HeaderWatchdogFeed extends Stream<Socket> implements ServerSocket {
   /// Builds the feed over [door]. [deadline] is the header-completion
-  /// deadline every delivered connection carries.
-  HeaderWatchdogFeed({required ServerSocket door, required Duration deadline})
-    : _door = door,
-      _deadline = deadline {
+  /// deadline every delivered connection carries; [onCut], when given,
+  /// runs once for every connection cut at that deadline (the owning
+  /// server counts it).
+  HeaderWatchdogFeed({
+    required ServerSocket door,
+    required Duration deadline,
+    void Function()? onCut,
+  }) : _door = door,
+       _deadline = deadline,
+       _onCut = onCut {
     _door.listen(_onAccepted, onError: (Object error) => _out.addError(error));
   }
 
   final ServerSocket _door;
   final Duration _deadline;
+  final void Function()? _onCut;
   final StreamController<Socket> _out = StreamController<Socket>();
   final Set<HeaderDeadlineSocket> _live = <HeaderDeadlineSocket>{};
   bool _closed = false;
@@ -66,6 +73,7 @@ class HeaderWatchdogFeed extends Stream<Socket> implements ServerSocket {
       socket,
       _deadline,
       onDead: () => _live.remove(wrapped),
+      onCut: _onCut,
     );
     _live.add(wrapped);
     _out.add(wrapped);
@@ -1046,8 +1054,13 @@ class HeaderTracker {
 // المالك يدمّر المقبس الداخلي ويغلق دفق تسليمه، فيبلغ النظير على السلك
 // بلا بايت ولا رد ولا رمز جديد.
 class HeaderDeadlineSocket implements Socket {
-  HeaderDeadlineSocket(this._inner, this._deadline, {void Function()? onDead})
-    : _onDead = onDead {
+  HeaderDeadlineSocket(
+    this._inner,
+    this._deadline, {
+    void Function()? onDead,
+    void Function()? onCut,
+  }) : _onDead = onDead,
+       _onCutReport = onCut {
     _out = StreamController<Uint8List>(
       sync: true,
       onPause: () => _sub.pause(),
@@ -1066,6 +1079,8 @@ class HeaderDeadlineSocket implements Socket {
         _inner.destroy();
         if (!_out.isClosed) _out.close();
         _markDead();
+        // العدّ للمالك: القطع صامت على السلك لا في العدّادات
+        _onCutReport?.call();
       },
     );
     _sub = _inner.listen(
@@ -1078,6 +1093,7 @@ class HeaderDeadlineSocket implements Socket {
   final Socket _inner;
   final Duration _deadline;
   final void Function()? _onDead;
+  final void Function()? _onCutReport;
   late final StreamController<Uint8List> _out;
   late final StreamSubscription<Uint8List> _sub;
   late HeaderTracker _scanner;

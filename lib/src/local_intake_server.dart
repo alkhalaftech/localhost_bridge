@@ -168,6 +168,7 @@ class BridgeCounters {
     required this.tlsHandshakesInFlight,
     required this.tlsSocketsCut,
     required this.tlsHandshakesDelivered,
+    required this.headerDeadlineCuts,
     required this.rejectionsByCode,
     required this.protocolShapeRejections,
     required this.pairingRejections,
@@ -220,6 +221,15 @@ class BridgeCounters {
   /// server was built, cumulative - the proof the secure door served
   /// through the feed.
   final int tlsHandshakesDelivered;
+
+  /// Connections cut at the header-completion deadline
+  /// ([BridgeConfig.headerTimeout]) since the server was built, cumulative,
+  /// on every listener (plain, unix, IPv6 and TLS after delivery). The
+  /// cut itself stays quiet on the wire - no bytes, no reply - so this
+  /// tally and its throttled warning line are where a host sees it. A
+  /// connection that closes on its own, or that the server closes for
+  /// any other reason, is never counted here.
+  final int headerDeadlineCuts;
 
   /// Every rejection answered since the server was built, by wire code -
   /// counted at the single reply exit, so no path can bypass the tally.
@@ -969,6 +979,7 @@ class LocalIntakeServer {
   // يبقيان عبر stop/start كي يقرأ المضيف تراكم الجسر كله لا الجيل الأخير
   int _tlsSocketsCut = 0;
   int _tlsHandshakesDelivered = 0;
+  int _headerDeadlineCuts = 0;
 
   /// An in-progress start guards the race: two parallel start calls would both
   /// see no server and bind two - the first leaking live with no reference.
@@ -1097,6 +1108,7 @@ class LocalIntakeServer {
         (_feed?.ongoingHandshakes ?? 0) + (_feedV6?.ongoingHandshakes ?? 0),
     tlsSocketsCut: _tlsSocketsCut,
     tlsHandshakesDelivered: _tlsHandshakesDelivered,
+    headerDeadlineCuts: _headerDeadlineCuts,
     rejectionsByCode: Map.unmodifiable(Map<String, int>.of(_rejectionsByCode)),
     protocolShapeRejections: _protocolShapeRejections,
     pairingRejections: _pairingRejections,
@@ -1612,12 +1624,29 @@ class LocalIntakeServer {
     onDelivered: () => _tlsHandshakesDelivered++,
     onOverHandshakeCap: _noteHandshakeCapLine,
     onOverConnectionCap: _noteAcceptCapLine,
+    onHeaderCut: _noteHeaderDeadlineCut,
   );
 
   // تلقيمة القبول العادي فوق مستمع مربوط: مهلة اكتمال الترويسات واحدة
   // على كل النقلات — القبول هنا هو لحظة الساعة، والتسليم فوري
-  HeaderWatchdogFeed _newPlainFeed(ServerSocket door) =>
-      HeaderWatchdogFeed(door: door, deadline: effectiveHeaderTimeout);
+  HeaderWatchdogFeed _newPlainFeed(ServerSocket door) => HeaderWatchdogFeed(
+    door: door,
+    deadline: effectiveHeaderTimeout,
+    onCut: _noteHeaderDeadlineCut,
+  );
+
+  // قطع موعد الترويسات: صامت على السلك، فيُعدّ هنا ويُكتب سطر مكبوح
+  // واحد في الثانية على الأكثر
+  void _noteHeaderDeadlineCut() {
+    _headerDeadlineCuts++;
+    final line = _headerCutWarnThrottle.admit(
+      'intake header deadline: a connection did not complete its request '
+      'headers within ${effectiveHeaderTimeout.inMilliseconds} ms — cut',
+    );
+    if (line != null) {
+      telemetry.warn(line, category: BridgeCategory.network);
+    }
+  }
 
   // سطر كبح السقف الداخلي: بنمط بقية أسطر السعة — سطر واحد في الثانية
   // على الأكثر بالساعة المحقونة، والسطر التالي يحمل عدد المكتوم،
@@ -2623,6 +2652,10 @@ class LocalIntakeServer {
     windowMs: _warnThrottleWindowMs,
   );
   late final _WarnThrottle _acceptCapWarnThrottle = _WarnThrottle(
+    nowMs: () => _now,
+    windowMs: _warnThrottleWindowMs,
+  );
+  late final _WarnThrottle _headerCutWarnThrottle = _WarnThrottle(
     nowMs: () => _now,
     windowMs: _warnThrottleWindowMs,
   );
