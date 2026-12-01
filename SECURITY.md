@@ -15,7 +15,8 @@ example apps).
 
 | Version | Supported |
 |---|---|
-| 0.1.x | yes |
+| 0.2.x (0.2.0-dev until release) | yes |
+| 0.1.x | security fixes only, until 0.2.0 is released |
 
 ## Threat model
 
@@ -181,14 +182,16 @@ These are stated plainly so no host builds on a false assumption:
   seat, but the handler may still complete in the background — a retried
   command can double-execute. Callers must deduplicate on
   `X-Correlation-Id` before retrying, not treat 504 as "not executed".
-- **A stuck handler with no `handlerTimeout`.** No deadline covers the
-  handler phase: a stuck handler holds its seat until it completes, and
-  its caller waits on a reply that may never come — sixteen stuck
-  handlers exhaust the service. Set `handlerTimeout` for the
-  disciplined path: the seat frees at the handler's budget with
-  `504 handler_timeout`, and the orphaned handler is counted in the
-  live-work budget; the full remedy (a bounded `stop()` and a default
-  budget) is planned for a later release.
+- **A stuck handler under `noHandlerTimeout`.** The handler budget is
+  on by default: `handlerTimeout` left at null selects
+  `BridgeConfig.handlerTimeout` (30 s shipped), and a handler running
+  past it is answered `504 handler_timeout`, its seat freed and the
+  still-running work counted as an orphan in the live-work budget;
+  `stop()` awaits orphans up to the same budget. Only a host that opts
+  out with `LocalIntakeServer.noHandlerTimeout` has no deadline over
+  the handler phase: there a stuck handler holds its seat until it
+  completes, its caller waits on a reply that may never come, and
+  sixteen stuck handlers exhaust the service.
 - **Host-side process-identity decisions.** The bridge never identifies
   peers; a host that decides to kill or trust a local process by image
   name (e.g. a `tasklist` prefix match) is forgeable by any process that
@@ -265,7 +268,9 @@ What the bridge guards now:
   cut earlier: a body that has not completed within
   `BridgeConfig.bodyTimeout` (10 s default, or the request timeout when
   that is shorter) is refused `408 request_timeout` and its seat freed.
-  A handler without a budget holds its seat until it completes. WebSocket
+  The handler phase has its own budget (`handlerTimeout`, 30 s by
+  default); only a handler under the explicit `noHandlerTimeout` opt-out
+  holds its seat until it completes. WebSocket
   channels count
   against this budget only after their credential: a channel still
   waiting for its credential sits in a small internal pool (8 channels
@@ -294,10 +299,11 @@ What remains:
   default, `0` the explicit opt-out) bounds each listed origin's rate —
   but a flood rotating across four or more distinct origin buckets can
   still occupy all sixteen seats, answering every further sender `503`.
-  The cap bounds one sender's share, never the sum of senders; set
-  `handlerTimeout` so a slow handler frees its seat early with a
-  reconcilable `504 handler_timeout` - without one a slow handler
-  holds its seat until it completes. Credential-less WebSocket
+  The cap bounds one sender's share, never the sum of senders; the
+  default handler budget (30 s) frees a slow handler's seat with a
+  reconcilable `504 handler_timeout` - lower `handlerTimeout` to free
+  it sooner; only under `noHandlerTimeout` does a slow handler hold its
+  seat until it completes. Credential-less WebSocket
   channels never join this flood: they wait in the internal channel
   pool (8 in total, min(`maxSeatsPerOrigin`, 8) per origin) that holds
   no seat, so origin rotation fills the pool — further channels are
@@ -324,7 +330,9 @@ What remains:
 - **Peak memory under origin rotation is bounded by the caps** — the
   two 10,000-entry maps plus `dart:io`'s own per-connection buffers,
   which the package does not bound.
-- **`dart:io` sets no limit on a single header's length.** The package
+- **`dart:io` caps the request header block at 1 MiB in total, not per
+  header** (its parser's header total-size limit; a single header may
+  use all of it). The package
   caps the headers it reads (`Origin` over 1,024 characters,
   `X-Bridge-Token` over 1,024 bytes); the seats bound requests in
   flight, and a connection closes under two bounds working together: a
@@ -407,11 +415,12 @@ its own side:
    present a listed origin (the header is forgeable outside a browser),
    which is why the empty-policy token path above stays the default for
    senders that do not need a browser.
-2. **Set `handlerTimeout`.** Without a budget a stuck handler holds its
-   seat indefinitely — no deadline covers the handler phase, and the
-   caller waits on a reply that may never come. A handler budget frees
-   the seat early with a reconcilable `504 handler_timeout` while the
-   irreversible command is being confirmed.
+2. **Keep a handler budget, sized to your commands.** The default
+   (`handlerTimeout` null → 30 s) frees a stuck handler's seat with a
+   reconcilable `504 handler_timeout`; lower it when your commands are
+   short, and do not pass `noHandlerTimeout` on this path - under it a
+   stuck handler holds its seat indefinitely and its caller waits on a
+   reply that may never come.
 3. **Give the handler a closed list of commands and refuse everything
    else.** The bridge hands opaque payloads to your handler; the allow
    list of what may run is host code, not bridge configuration.
@@ -453,7 +462,7 @@ on the roadmap. The names are the tests' real names.
 | JSON amplification (small body, huge parse) | Structural-element and depth count before decode, `413 payload_too_complex` | `a 1MiB body of empty JSON elements is rejected with 413 payload_too_complex before parsing` · `braces and commas inside JSON strings are not counted as elements` (`intake_limits_test`) · `json amplification: 16 concurrent 1MiB bodies of empty objects stay under a declared ceiling` (`resources_test`) · `a real nested 1MB body over the live wire leaves the server alive` (`wire_contract_test`) · `deep nesting under the element cap is refused before decode` (`intake_health_test`) |
 | Body flood / memory growth | Byte cap with early refusal, bounded buffers | `300 consecutive 413 rejections: RSS stays stable` (`hardened_open_test`) · `body resources: 15 chunked rejections over the cap plus 15 accepts at the cap — RSS never escapes` (`resources_test`) |
 | Seat starvation by early rejections | Every pre-body rejection replies and cuts, draining in a background that holds no seat | `sixteen early-rejected connections with an unfinished body cannot starve the next legitimate request` · `every attacker connection is closed after the request timeout with margin, and the next request is served` (`early_reject_cut_test`) · `above the concurrent request cap: 503 comes immediately without waiting` (`intake_limits_test`) |
-| Stuck handler pinning seats | `handlerTimeout` frees the seat with a reconcilable 504; without it the handler holds its seat - the documented hold | `a null handler budget lets a handler run past the request timeout and answer 200 - the total deadline never reaches the handler phase` · `a handler budget longer than the request timeout answers 504 at its own deadline and counts the handler as an orphan` · `sixteen handlers without a handler budget hold their seats past the request timeout - the seventeenth request is refused 503 server_busy` (`handler_deadline_contract_test`) · `handler exceeds handlerTimeout: 504 handler_timeout, seat freed, late ignored` · `orphan handlers count against the live-work budget: the 17th request is refused before any new handler` (`intake_health_test`) |
+| Stuck handler pinning seats | The default handler budget (30 s) frees the seat with a reconcilable 504; only under `noHandlerTimeout` does the handler hold its seat - the documented hold | `the noHandlerTimeout constant lets a handler run past the request timeout and answer 200 - the total deadline never reaches the handler phase` · `a handler budget longer than the request timeout answers 504 at its own deadline and counts the handler as an orphan` · `sixteen handlers under the noHandlerTimeout constant hold their seats past the request timeout - the seventeenth request is refused 503 server_busy` (`handler_deadline_contract_test`) · `handler exceeds handlerTimeout: 504 handler_timeout, seat freed, late ignored` · `orphan handlers count against the live-work budget: the 17th request is refused before any new handler` (`intake_health_test`) |
 | Replay after `504 handler_timeout` | Reconcile on `X-Correlation-Id`; the reference ledger registers before the work runs | `the same command twice: the second send after an artificial 504 replays the stored reply and the work ran once` · `a duplicate racing the first execution is refused while it runs, then replayed once the first settles` · `a flood of fresh ids cannot evict a running command: the repeat sees duplicate_in_flight and the work stays one execution` (`idempotent_handler_test`) |
 | Log-line injection via control characters or oversized origins | Sanitize and truncate to 200 characters before any log or measurement context | `logged Origin is stripped of control characters and capped` (`intake_protection_test`) · `strips control characters (BEL, ESC) before it truncates` · `caps a 1,024-character value at exactly 200 characters` · `an Origin carrying BEL and ESC control characters is refused 400 origin_malformed before any measurement context captures it` (`origin_telemetry_sanitized_test`) · `no rejection line and no telemetry context carries an Origin longer than the cap` (`origin_cap_test`) |
 | Raw disclosure through telemetry contexts | Sanitized origin only; correlation id replaced, only its length logged | `a long well-formed Origin reaches the measurement context truncated to exactly 200 characters` · `an ordinary short Origin reaches the measurement context exactly as sent` (`origin_telemetry_sanitized_test`) · `correlation id: valid is honored — invalid replaced, only its length logged` (`priority_contract_test`) · `the seam carries level, category, error, stack, and context without loss` (`telemetry_seam_test`) |
@@ -465,7 +474,7 @@ on the roadmap. The names are the tests' real names.
 | Consent-question flooding | 3 open windows, a 10-per-10-minutes ask budget, honest `Retry-After` | `question-budget Retry-After tells the honest multi-minute wait` (`wire_contract_test`) · `a throwing consent callback consumes the question budget` · `a late answer for an open question survives a thousand abandoned windows` (`intake_protection_test`) |
 | Slowloris / body drip | Absolute body deadline, `408`, trickling senders never hold a gate | `a request stalling mid-body is answered with 408 within the timeout` · `a chunked body completing after the deadline is rejected 408, handler untouched` · `a drip under the silence window is cut by the absolute deadline before 1.25x of it` (`intake_limits_test`) · `413 drain cut on time: a trickling sender never holds the gate` (`wire_contract_test`) |
 | 413 drain abuse | Bounded drain budget, cut past it | `413 drain is bounded: past four bodies the connection is cut` · `413 drain cut on the byte-counter path: a chunked body with no Content-Length past the cap` · `both 413 responses name the 1 MiB limit, never 0MB` (`wire_contract_test`) |
-| Handler crash information leak | Fixed `500` body; host error text only for trusted senders | `a handler crash still answers 500 internal - the internal-error path is unchanged` (`parser_error_test`) · `safety net: escaped exception returns 500 internal, server stays alive` (`intake_health_test`) · `host failure detail hidden from unapproved origin, shown to trusted one` (`hardened_open_test`) · `a wrong token never earns the host message even over a spent budget; the verified token does` (`priority_contract_test`) |
+| Handler crash information leak | Fixed `500` body; host error text only for trusted senders | `a handler crash still answers 500 internal - the internal-error path is unchanged` (`parser_error_test`) · `host failure detail hidden from unapproved origin, shown to trusted one` (`hardened_open_test`) · `a wrong token never earns the host message even over a spent budget; the verified token does` (`priority_contract_test`) |
 | Reading replies cross-origin | CORS echo for the admitted only | `no ACAO for unlisted origin; listed and allow-all echo theirs` · `token-only host: a preflight from any origin carries no ACAO` (`hardened_open_test`) · `CORS echo of 503 and 400 for listed origins — rejects stay echoless` · `declined discovery origins (origin_declined) see no ACAO` (`priority_contract_test`) |
 | Warning-line flooding (log spam) | Every warning throttled to one line per second with the muted count | `a thousand busy rejects within one injected second write exactly one warning line, and the next second writes a line carrying the muted count` · `a thousand orphan-busy rejects within one injected second write exactly one warning line, and the next second writes a line carrying the muted count` · `a thousand handler timeouts within one injected second write exactly one warning line, and the next second writes a line carrying the muted count` · `a thousand total-deadline cuts within one injected second write exactly one warning line, and the next second writes a line carrying the muted count` (`throttled_warnings_test`) · `correlation-id warning throttle on the injected clock: per-second cap, suppressed count reported` (`priority_contract_test`) |
 | Non-root path abuse | Wire unchanged, throttled warning only | `a POST on /x is still served 200 with the handler invoked - the wire behavior does not change` · `a thousand POSTs to /x within one injected second write exactly one warning line, and the next second writes a line carrying the muted count` · `an OPTIONS preflight on /x answers 204 and writes no path warning - only the command method warns` · `a bloated request path is capped inside the warning line` (`reserved_path_warning_test`) |
@@ -477,8 +486,11 @@ on the roadmap. The names are the tests' real names.
 ## Binding and deployment notes
 
 - Bind stays `InternetAddress.loopbackIPv4`; the package never binds
-  `0.0.0.0`/`anyIPv4` and exposes no IPv6 listener. If a host ever adds
-  one, `[::1]:port` must join the authority set in the same change.
+  `0.0.0.0`/`anyIPv4`. The IPv6 loopback listener is opt-in
+  (`BridgeConfig.listenIPv6Loopback`, off by default): when on, the
+  package binds `::1` on the same port and adds `[::1]:port` and `::1`
+  to the authority set in the same step, so the Host guard covers it;
+  with it off no IPv6 listener exists and those spellings are refused.
 - The package stays dependency-free. The one process it ever spawns is
   the system `/bin/chmod` at its full path, run only when the optional
   unix-socket listener is armed (Linux and macOS) and only on that

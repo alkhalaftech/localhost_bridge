@@ -124,9 +124,14 @@
   trailers after the zero chunk).
   On the TLS transport the deadline rides inside the delivered socket,
   which stays a `SecureSocket`: a handler reads `requestedUri.scheme`
-  as `https`. On Dart 3.8.0 the parser refuses a `Transfer-Encoding`
-  whose value is not exactly `chunked` and closes the connection; on
-  Dart 3.13 and later it reads the value's last comma piece.
+  as `https`. The SDK generations differ on `Transfer-Encoding`: on
+  Dart 3.8-3.11 a value that is not exactly `chunked` is not refused -
+  the request is framed by a `Content-Length` that precedes the
+  `Transfer-Encoding` line (or carries no body) and the bytes after it
+  are read as the next request; Dart 3.12 treats
+  the request as chunked when any comma piece is `chunked`; Dart 3.13
+  and later reads the last comma piece and refuses (closes) a request
+  whose last piece is not `chunked`.
 - Behavior: a host telemetry sink that throws no longer breaks the
   wire. Every call into `BridgeTelemetry` is now made through an
   internal guard: a throwing `info`/`warn`/`error` line is dropped, a
