@@ -716,11 +716,24 @@ class _RawSecureAdapter implements SecureSocket {
   @override
   InternetAddress get address => raw.address;
 
+  // بعد قطع الحزمة أو انتهاء الاتصال يهدم dart:io مرشّح TLS فيرمي
+  // getter الشهادة TypeError (فحص null داخلي) - والعقد العام لـ
+  // SecureSocket يَعِد بـ null حين لا شهادة. يُرجع null إذن
   @override
-  X509Certificate? get peerCertificate => raw.peerCertificate;
+  X509Certificate? get peerCertificate =>
+      _afterFilter(() => raw.peerCertificate);
 
   @override
-  String? get selectedProtocol => raw.selectedProtocol;
+  String? get selectedProtocol => _afterFilter(() => raw.selectedProtocol);
+
+  T? _afterFilter<T>(T? Function() read) {
+    if (_rawDead) return null;
+    try {
+      return read();
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   // ignore: deprecated_member_use
