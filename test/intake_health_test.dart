@@ -747,68 +747,62 @@ void main() {
     },
   );
 
-  test(
-    'a sink that throws on the listening line no longer fails the bind: '
-    'start keeps the preferred port and the throw is counted',
-    () async {
-      // احتلال منفذ ثم تحريره: رقم المنفذ الأول معروف حتما لا مخمَّن
-      final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final preferred = squat.port;
-      await squat.close();
-      final spareHolder = await ServerSocket.bind(
-        InternetAddress.loopbackIPv4,
-        0,
-      );
-      final sparePort = spareHolder.port;
-      await spareHolder.close();
+  test('a sink that throws on the listening line no longer fails the bind: '
+      'start keeps the preferred port and the throw is counted', () async {
+    // احتلال منفذ ثم تحريره: رقم المنفذ الأول معروف حتما لا مخمَّن
+    final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final preferred = squat.port;
+    await squat.close();
+    final spareHolder = await ServerSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    final sparePort = spareHolder.port;
+    await spareHolder.close();
 
-      final rec = _ThrowsOnceOnInfo();
-      final srv = _server(telemetry: rec);
-      final port = await srv.start(
-        preferredPort: preferred,
-        fallbacks: [sparePort],
-      );
-      expect(rec.throwsLeft, 0, reason: 'the sink really threw once');
-      expect(
-        port,
-        preferred,
-        reason:
-            'the listening line is guarded: the throw is dropped, '
-            'so the first bind stands and no fallback is needed',
-      );
-      expect(srv.isListening, isTrue);
-      expect(srv.counters.telemetrySinkFailures, 1);
+    final rec = _ThrowsOnceOnInfo();
+    final srv = _server(telemetry: rec);
+    final port = await srv.start(
+      preferredPort: preferred,
+      fallbacks: [sparePort],
+    );
+    expect(rec.throwsLeft, 0, reason: 'the sink really threw once');
+    expect(
+      port,
+      preferred,
+      reason:
+          'the listening line is guarded: the throw is dropped, '
+          'so the first bind stands and no fallback is needed',
+    );
+    expect(srv.isListening, isTrue);
+    expect(srv.counters.telemetrySinkFailures, 1);
 
-      await srv.stop();
-      final p2 = await srv.start(preferredPort: 0);
-      expect(p2, greaterThan(0));
-      await srv.stop();
-    },
-  );
+    await srv.stop();
+    final p2 = await srv.start(preferredPort: 0);
+    expect(p2, greaterThan(0));
+    await srv.stop();
+  });
 
-  test(
-    'a telemetry crash after bind on the only candidate no longer fails '
-    'start: the server listens there and the throw is counted',
-    () async {
-      final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-      final candidate = squat.port;
-      await squat.close();
+  test('a telemetry crash after bind on the only candidate no longer fails '
+      'start: the server listens there and the throw is counted', () async {
+    final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final candidate = squat.port;
+    await squat.close();
 
-      final rec = _ThrowsOnceOnInfo();
-      final srv = _server(telemetry: rec);
-      final port = await srv.start(preferredPort: candidate);
-      expect(rec.throwsLeft, 0, reason: 'the sink really threw post-bind');
-      expect(port, candidate);
-      expect(srv.isListening, isTrue);
-      expect(srv.port, candidate);
-      expect(srv.counters.telemetrySinkFailures, 1);
-      await srv.stop();
-      // والحالة سليمة لبدء تالٍ: لا StateError يطارد
-      final next = await srv.start(preferredPort: 0);
-      expect(next, greaterThan(0));
-      await srv.stop();
-    },
-  );
+    final rec = _ThrowsOnceOnInfo();
+    final srv = _server(telemetry: rec);
+    final port = await srv.start(preferredPort: candidate);
+    expect(rec.throwsLeft, 0, reason: 'the sink really threw post-bind');
+    expect(port, candidate);
+    expect(srv.isListening, isTrue);
+    expect(srv.port, candidate);
+    expect(srv.counters.telemetrySinkFailures, 1);
+    await srv.stop();
+    // والحالة سليمة لبدء تالٍ: لا StateError يطارد
+    final next = await srv.start(preferredPort: 0);
+    expect(next, greaterThan(0));
+    await srv.stop();
+  });
 
   test(
     'handlerTimeout: null selects the default budget and a fast handler '
