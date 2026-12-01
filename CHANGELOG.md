@@ -106,10 +106,16 @@
   longer than `requestTimeout`, else `ArgumentError` at server
   construction, and the deadline in force reads as
   `server.effectiveHeaderTimeout`. Every request shape keeps its
-  clock until its headers end - a header line past the scanner's cap,
-  a lone `Upgrade` header, a chunked body, a long header block - so a
-  request never disarms the deadline for the one after it, and a
-  stalled header holds a bounded buffer that does not grow per byte.
+  clock until its headers end - a long or space-padded header line, a
+  folded (obs-fold) header, a lone `Upgrade` header, a chunked body, a
+  long header block - so a request never disarms the deadline for the
+  one after it. The scanner frames each request exactly as the running
+  SDK's own parser does (its `Content-Length`, `Transfer-Encoding` and
+  `Connection` rules differ between Dart 3.8-3.11, 3.12 and 3.13+, and
+  each generation is mirrored), so a legitimate request whose framing
+  line is padded past any length is never cut mid-body and its
+  kept-alive connection is never cut for silence; the scanner keeps
+  fixed-size state per connection and buffers no header text.
   On the TLS transport the deadline rides inside the delivered socket,
   which stays a `SecureSocket`: a handler reads `requestedUri.scheme`
   as `https`. On Dart 3.8.0 the parser refuses a `Transfer-Encoding`

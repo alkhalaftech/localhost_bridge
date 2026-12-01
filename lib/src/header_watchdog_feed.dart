@@ -11,11 +11,11 @@
 // بايت من الطلب التالي حصراً لا عند انتهاء الرد السابق - فالمُبقى الخامل
 // لا ساعة عليه ويبقى تحت مهلة الخمول. والقطع هادئ: تدمير المقبس الداخلي
 // يبلغ النظير على السلك بلا بايت ولا رد ولا رمز جديد. وتفريص الطلب
-// التالي لا يحتاج إعادة بناء محلل: ماسح أسطر واحد يجمع آخر
-// Content-Length وTransfer-Encoding وUpgrade، وكل ما لا يُفهم يُسحب
-// (التسريح يوقف التسليح المستقبلي ويُبقي ساعة الطلب الجاري صادقة حتى
-// مُنهي ترويساته يُلغيها) - اتجاه السلامة هو تسريحٌ لا قطعٌ كاذب، والأجسام
-// المعلنة بالعدد تُعدّ عدداً حصراً فلا بايت جسم يُمسّ ولا يُفحص نمطه
+// التالي لا يحتاج إعادة بناء محلل: ماسح أسطر واحد بحالة ثابتة الحجم
+// يحاكي محلل SDK الجاري (FramingDialect) في Content-Length
+// وTransfer-Encoding وConnection، وما يرفضه dart:io لا يُسرَّح - اتجاه
+// السلامة لا قطعٌ كاذب ولا تسريحٌ مجاني، والأجسام المعلنة بالعدد تُعدّ
+// عدداً حصراً فلا بايت جسم يُمسّ ولا يُفحص نمطه
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -114,6 +114,51 @@ class HeaderWatchdogFeed extends Stream<Socket> implements ServerSocket {
   InternetAddress get address => _door.address;
 }
 
+/// The generation of the dart:io HTTP request parser this process runs -
+/// the scanner mirrors its framing decisions per generation, because the
+/// three generations the package's SDK range spans read the same bytes
+/// differently:
+/// * [exactValue] (Dart 3.8-3.11): a `Transfer-Encoding` line is chunked
+///   only when its whole value is `chunked` (case-insensitive), the flag
+///   never resets on a later line, a non-chunked request is not refused,
+///   and a `Content-Length` after the first `Transfer-Encoding` is not
+///   added to the headers (http_parser.dart 3.8.0:706-770, the TE branch :738-744).
+/// * [anyToken] (Dart 3.12): as above, but any comma-separated token equal
+///   to `chunked` sets the flag (3.12.0:749-761).
+/// * [lastToken] (Dart 3.13 and later): the last token of the last
+///   non-empty `Transfer-Encoding` line decides, and a request whose
+///   final coding is not `chunked` is refused and closed (3.13.0:405-414,
+///   781-790).
+// جيل محلل dart:io: الفاحص يحاكي قرارات التأطير لكل جيل، لأن الأجيال
+// الثلاثة في مدى SDK الحزمة تقرأ البايتات نفسها قراءات مختلفة
+enum FramingDialect {
+  /// Dart 3.8-3.11.
+  exactValue,
+
+  /// Dart 3.12.
+  anyToken,
+
+  /// Dart 3.13 and later.
+  lastToken,
+}
+
+/// The [FramingDialect] for a `Platform.version` string; anything it
+/// cannot read is taken as the newest generation.
+FramingDialect framingDialectFor(String platformVersion) {
+  final m = RegExp(r'^(\d+)\.(\d+)').firstMatch(platformVersion);
+  if (m == null) return FramingDialect.lastToken;
+  final major = int.parse(m.group(1)!);
+  final minor = int.parse(m.group(2)!);
+  if (major < 3) return FramingDialect.exactValue;
+  if (major > 3) return FramingDialect.lastToken;
+  if (minor <= 11) return FramingDialect.exactValue;
+  if (minor == 12) return FramingDialect.anyToken;
+  return FramingDialect.lastToken;
+}
+
+/// The dialect of the running SDK, read once.
+final FramingDialect hostFramingDialect = framingDialectFor(Platform.version);
+
 /// The clock and the request-header scanner for one connection - one
 /// class shared by both transports: the plain wrapper
 /// (HeaderDeadlineSocket) and the TLS adapter, which hosts it inside the
@@ -126,17 +171,19 @@ class HeaderWatchdogFeed extends Stream<Socket> implements ServerSocket {
 /// carries no clock and stays under the idle timeout. At the deadline
 /// the cut is quiet through [onCut]: the owner destroys its socket and
 /// closes its delivered stream - no bytes, no reply, no new wire code.
-/// The scanner reads only what a request line needs: lines end at LF (a
-/// superset of CRLF, so every header block the server's own parser
-/// terminates, this scan terminates too), the last `Content-Length` and
-/// a `Transfer-Encoding` that ends in `chunked` and an `Upgrade` header
-/// are remembered, and everything the scan cannot make sense of is NOT
-/// retired - in every such shape dart:io itself refuses the request and
-/// closes the connection (the parser sources are cited at
-/// _noteCandidate), so the clock stays honest and the connection stays
-/// covered. Bodies are never scanned for shape: a declared length is
-/// counted byte-wise, and a chunked body is tracked by the chunked
-/// grammar to its cycle end.
+/// The scanner frames each request the way the running SDK's own parser
+/// does ([FramingDialect]): lines end at LF (a superset of CRLF, so every
+/// header block the server's parser terminates, this scan terminates
+/// too); `Content-Length`, `Transfer-Encoding` and `Connection` are
+/// matched by name byte by byte and their values digested in fixed-size
+/// state - leading and trailing spaces dropped, an obs-fold continuing the
+/// value with one space, tokens split by the generation's own tokenizer -
+/// so a long padded line is framed exactly, never dropped, and no line
+/// buffer exists to cap. A value dart:io refuses (it closes the
+/// connection itself) leaves the clock where it is: nothing the scan
+/// cannot frame is retired. Bodies are never scanned for shape: a
+/// declared length is counted byte-wise, and a chunked body is tracked by
+/// the chunked grammar to its cycle end.
 // الساعة ومُفرِّص الترويسات معاً لاتصال واحد — صنفٌ واحد يُستعمل في
 // المسارين: الغلاف العادي (HeaderDeadlineSocket) والمحوّل الآمن
 // (_RawSecureAdapter) الذي يحتضنه داخل المقبس المسلَّم نفسه. الساعة
@@ -145,24 +192,28 @@ class HeaderWatchdogFeed extends Stream<Socket> implements ServerSocket {
 // وعلى الاتصال المُبقى تُسلَّح عند أول بايت من الطلب التالي حصراً —
 // اتصالٌ لا يرسل شيئاً بعد ردّه بلا ساعة ويبقى تحت مهلة الخمول. عند
 // الموعد القطع هادئاً عبر نداء onCut: المالك يدمّر مقبسه ويغلق دفق
-// تسليمه — لا بايت ولا رد ولا رمز جديد. المُفرِّص يقرأ ما يحتاجه سطر
-// الطلب وحده: الأسطر تنتهي بـ LF (أشمل من CRLF فكل مُنهي يعرفه الخادم
-// يُنهيه هذا الماسح)، وآخر Content-Length وTransfer-Encoding المحصور
-// بـ chunked وUpgrade تُحفظ، وما لا يفهمه الفاحص لا يُسرَّح — في كل
-// حالة من تلك يرفضه dart:io ويغلق الاتصال (برهان مصدر SDK بأرقام
-// الأسطر في تعليق _noteCandidate) فلا اتصال يعاد استعماله ليُقطع
-// خطأً. الأجسام لا تُفحص شكلاً: المعلن يُعدّ بايتاً بايتاً، والمقطّع
-// يُتتبع بقواعد نهاية دورته حصراً.
+// تسليمه — لا بايت ولا رد ولا رمز جديد. والمُفرِّص يؤطّر كل طلب كما
+// يؤطّره محلل SDK الجاري نفسه (FramingDialect): الأسطر تنتهي بـ LF،
+// والأسماء الثلاثة تُطابق بايتاً بايتاً، وقيمها تُهضم بحالة ثابتة الحجم
+// بلا مخزن (طرح البادئ والختامي، والطيّ مسافة، والتقطيع بمجزئ الجيل)،
+// فالسطر الطويل المبطّن يُؤطَّر بدقة ولا يُسقط. والقيمة التي يرفضها
+// dart:io (فيغلق الاتصال بنفسه) لا تُسرّح شيئاً. الأجسام لا تُفحص شكلاً:
+// المعلن يُعدّ بايتاً بايتاً، والمقطّع يُتتبع بقواعد نهاية دورته حصراً.
 class HeaderTracker {
-  HeaderTracker({required Duration deadline, required void Function() onCut})
-    : _deadline = deadline,
-      _onCut = onCut {
+  HeaderTracker({
+    required Duration deadline,
+    required void Function() onCut,
+    FramingDialect? dialect,
+  }) : _deadline = deadline,
+       _onCut = onCut,
+       _dialect = dialect ?? hostFramingDialect {
     // الساعة من لحظة الولادة (القبول عادياً، والتسليم آمناً)
     _arm();
   }
 
   final Duration _deadline;
   final void Function() _onCut;
+  final FramingDialect _dialect;
   Timer? _timer;
   bool _dead = false;
   bool _armed = false;
@@ -173,9 +224,6 @@ class HeaderTracker {
 
   // ── مُفرِّص الترويسات: أسطر الطلب، وعدّ الجسم المعلن، والتسريح ──
   static const int _maxLineBytes = 16384;
-  // سقف مخزن السطر المرشّح: قيم الترويسات الأربع المتتبعة قصيرة، فلا
-  // يحجز اتصالٌ معلّق بسطر مرشّح أكثر من هذا مهما طال سطره
-  static const int _maxCandidateBytes = 256;
   static const int _phaseHeaders = 0;
   static const int _phaseBody = 1;
   static const int _phaseRetired = 2;
@@ -187,8 +235,8 @@ class HeaderTracker {
   int _bodyLeft = 0;
   // حقائق التأطير المرآة من محلل dart:io: هل Connection يحمل الرمز
   // upgrade (هو وحده معيار الترقية عنده)، وهل مُرّت ترويسة
-  // Transfer-Encoding (فالطلب الذي لا تنتهي بترميزه الأخير chunked
-  // يرفضه ويغلق)
+  // Transfer-Encoding، وهل جاء Content-Length قبل أول Transfer-Encoding
+  // (الجيلان الأقدمان لا يضيفان العدد الآتي بعده)
   bool _connUpgrade = false;
   bool _te = false;
   // قواعد الجسم المقطّع كما يقرؤها dart:io: حجم ست عشري ثم امتداد
@@ -199,7 +247,6 @@ class HeaderTracker {
   bool _ckDigits = false;
   int _ckLeft = 0;
   int _ckLine = 0;
-
   // ── الساعة ──
 
   // المؤقت كسول واحد لكل اتصال: التسليح يخزّن موعداً مطلقاً وينشئ
@@ -269,57 +316,152 @@ class HeaderTracker {
 
   // ── التفريص ──
 
-  // فاحص مقطعي: السطر يُتتبع بطوله وأول بايت فيه، ولا نسخ إلا لسطر
-  // مرشّح يبدأ بـ c أو t أو u (أول حرف لأسماء الترويسات الثلاث
-  // المتتبعة)، في مخزن بايتات واحد لكل اتصال يتضاعف عند الحاجة، وفك
-  // النص لواحدة من الترويسات المطابقة وحدها. بلا قائمة تنمو بايتاً
-  // بايتاً وبلا نص لكل سطر — فكل ما يُحسب هو الطول.
+  // فاحص مقطعي بحالة ثابتة الحجم: السطر يُتتبع بطوله وأول بايت فيه،
+  // واسم الترويسة يُطابَق بايتاً بايتاً على الأسماء الثلاثة المتتبعة
+  // (Content-Length وTransfer-Encoding وConnection) ثم تُهضم قيمتها
+  // بآلة حالات بلا مخزن — فلا سقف يُتجاوز ولا سطر طويل مبطّن بمسافات
+  // يُسقط من الحساب، ولا يُنسخ بايت. والقيمة تُقرأ كما يقرؤها
+  // محلل dart:io نفسه: المسافات البادئة تُطرح، والطيّ (سطر يبدأ بمسافة
+  // أو جدولة) يُلحق بالقيمة السابقة مسافةً واحدة، والمسافات
+  // الختامية تُطرح، ثم تُقطّع إلى رموز بمجزئ إصدار dart:io الجاري
+  // ([FramingDialect]).
   int _lineLen = 0;
   int _lineFirst = -1;
-  bool _lineCand = false;
-  Uint8List _cand = Uint8List(64);
-  int _candLen = 0;
 
-  void _candAdd(Uint8List chunk, int from, int to) {
-    final n = to - from;
-    if (_candLen + n > _cand.length) {
-      var cap = _cand.length * 2;
-      while (cap < _candLen + n) {
-        cap *= 2;
-      }
-      final grown = Uint8List(cap);
-      grown.setRange(0, _candLen, _cand);
-      _cand = grown;
-    }
-    _cand.setRange(_candLen, _candLen + n, chunk, from);
-    _candLen += n;
-  }
+  // نوع السطر الجاري: غير متتبع، أو اسمٌ قيد المطابقة، أو قيمة أحد
+  // الثلاثة
+  static const int _kNone = 0;
+  static const int _kName = 1;
+  static const int _kCl = 2;
+  static const int _kTe = 3;
+  static const int _kCo = 4;
+  int _kind = _kNone;
+  int _nameLen = 0;
+  int _nameMask = 0;
+  // قيمة متتبعة انتهى سطرها ولم يُحسم بعدُ هل يليها طيّ: تُحسم عند أول
+  // بايت من السطر التالي، أو عند السطر الفارغ
+  int _pendKind = _kNone;
+  // أول بايت من سطر الطيّ هو علامة الطيّ نفسها لا جزء من القيمة
+  bool _foldMark = false;
 
-  /// Bytes currently reserved for the tracked header-line buffer -
-  /// the allocated capacity of the buffer, not the filled length. For
-  /// tests only: the deterministic memory witness reads it to pin the
-  /// reservation under the scanner's cap. The class is not exported, so
-  /// the package's public surface stays unchanged.
-  // القارئ للاختبار حصراً: ما يحجزه المخزن يُعدّ لا يُقاس — الشاهد
-  // الحتمي يقرأ السعة المحجوزة مباشرة بدل قياس ذاكرة عملية فرعية
-  int get candidateReservedBytes => _cand.length;
+  /// Bytes the scanner reserves per connection for header-line text. The
+  /// scanner keeps no line buffer at all: names are matched and values
+  /// digested byte by byte in fixed-size state, so this is always 0. For
+  /// tests only (the deterministic memory witness reads it); the class is
+  /// not exported, so the package's public surface stays unchanged.
+  // القارئ للاختبار حصراً: لا مخزن سطر أصلاً، فالمحجوز صفر مهما طال
+  // السطر أو تجزّأ وصوله
+  int get candidateReservedBytes => 0;
 
-  void _lineStart(int b) {
-    _lineFirst = b;
-    final l = b | 0x20;
-    _lineCand = l == 0x63 || l == 0x74 || l == 0x75;
-    _candLen = 0;
-  }
+  /// For tests only: whether the scanner sits between requests - the
+  /// last request's framing ended and no byte of the next one arrived, so
+  /// no clock runs. The differential witness compares it with what the
+  /// SDK's own parser served.
+  // للاختبار حصراً: الفاحص بين طلبين — تأطير الطلب السابق انتهى ولا
+  // ساعة قبل أول بايت من التالي
+  bool get betweenRequests => _phase == _phaseHeaders && _awaitingFirstByte;
+
+  /// For tests only: whether the header clock is armed right now.
+  bool get clockArmed => _armed;
+
+  /// For tests only: whether the scanner retired after an upgrade.
+  bool get retired => _phase == _phaseRetired;
 
   void _lineReset() {
     _lineLen = 0;
     _lineFirst = -1;
-    _lineCand = false;
-    _candLen = 0;
+    _kind = _kNone;
+    _foldMark = false;
   }
 
   // السطر الفارغ: لا بايتات، أو بايت CR وحده (CRLF مُجرد طرفه)
   bool get _lineEmpty => _lineLen == 0 || (_lineLen == 1 && _lineFirst == 0x0D);
+
+  // أول بايت من سطر غير فارغ في طور الترويسات: طيٌّ لقيمة متتبعة
+  // معلّقة، أو حسمها ثم بداية سطر جديد
+  void _lineBegin(int b) {
+    _lineFirst = b;
+    if (_pendKind != _kNone) {
+      if (b == 0x20 || b == 0x09) {
+        // obs-fold: dart:io يستبدل الطيّ بمسافة واحدة ثم يطرح المسافات
+        // البادئة للسطر التالي، والقيمة نفسها تستمر
+        _kind = _pendKind;
+        _pendKind = _kNone;
+        _foldMark = true;
+        _valueFold();
+        return;
+      }
+      _finalizePending();
+    }
+    final l = b | 0x20;
+    if (l == 0x63 || l == 0x74) {
+      _kind = _kName;
+      _nameLen = 0;
+      _nameMask = 0x7;
+    } else {
+      _kind = _kNone;
+    }
+  }
+
+  // بايتات [from, to) من سطر متتبع (اسمٌ قيد المطابقة أو قيمة)
+  void _lineBytes(Uint8List chunk, int from, int to) {
+    for (var k = from; k < to; k++) {
+      final b = chunk[k];
+      if (_kind == _kName) {
+        _nameByte(b);
+        if (_kind == _kNone) return;
+        continue;
+      }
+      if (_vCr) {
+        // CR في وسط السطر: dart:io يرمي ("Failed to parse HTTP") فيغلق
+        _vBad = true;
+        _vCr = false;
+      }
+      if (b == 0x0D) {
+        _vCr = true;
+        continue;
+      }
+      if (_vStart) {
+        if (b == 0x20 || b == 0x09) continue;
+        _vStart = false;
+      }
+      _valueByte(b);
+    }
+  }
+
+  void _nameByte(int b) {
+    if (b == 0x3A) {
+      final p = _nameLen;
+      if ((_nameMask & 0x1) != 0 && p == _nCl.length) {
+        _kind = _kCl;
+      } else if ((_nameMask & 0x2) != 0 && p == _nTe.length) {
+        _kind = _kTe;
+      } else if ((_nameMask & 0x4) != 0 && p == _nCo.length) {
+        _kind = _kCo;
+      } else {
+        _kind = _kNone;
+        return;
+      }
+      _valueReset();
+      return;
+    }
+    final l = (b >= 0x41 && b <= 0x5A) ? b + 0x20 : b;
+    final p = _nameLen++;
+    var mask = _nameMask;
+    if ((mask & 0x1) != 0 && (p >= _nCl.length || _nCl[p] != l)) mask &= ~0x1;
+    if ((mask & 0x2) != 0 && (p >= _nTe.length || _nTe[p] != l)) mask &= ~0x2;
+    if ((mask & 0x4) != 0 && (p >= _nCo.length || _nCo[p] != l)) mask &= ~0x4;
+    _nameMask = mask;
+    if (mask == 0) _kind = _kNone;
+  }
+
+  // نهاية سطر غير فارغ: القيمة المتتبعة تُعلّق حتى يُعرف هل يليها طيّ
+  void _lineEnd() {
+    if (_kind >= _kCl) {
+      _vCr = false;
+      _pendKind = _kind;
+    }
+  }
 
   void _track(Uint8List chunk) {
     var i = 0;
@@ -337,19 +479,15 @@ class HeaderTracker {
             j++;
           }
           if (j > i) {
-            if (_lineLen == 0) _lineStart(chunk[i]);
-            if (_lineCand) {
-              if (_candLen + (j - i) <= _maxCandidateBytes) {
-                _candAdd(chunk, i, j);
-              } else {
-                // سطر مرشّح أطول من سقف مخزنه: لا يُفهم فلا يُسرَّح والساعة
-                // باقية. وقد يقبله dart:io إن كانت قيمته مبطّنة بمسافات،
-                // فيُخطئ الفاحص حدود ذلك الطلب، وأسوأ الأثر قطعُ اتصاله
-                // المُبقى عند الموعد بدل مهلة الخمول، لا تعطيل المهلة
-                _lineCand = false;
-                _candLen = 0;
+            var from = i;
+            if (_lineLen == 0) {
+              _lineBegin(chunk[i]);
+              if (_foldMark) {
+                _foldMark = false;
+                from++;
               }
             }
+            if (_kind != _kNone) _lineBytes(chunk, from, j);
             _lineLen += j - i;
             if (_lineLen > (1 << 30)) _lineLen = 1 << 30;
           }
@@ -359,12 +497,11 @@ class HeaderTracker {
           }
           i = j + 1; // الـLF
           if (_lineEmpty) {
+            _finalizePending();
             _lineReset();
             _headersComplete();
           } else {
-            // القيمة التي لا يفهمها الفاحص لا تُسرّح — البرهان في
-            // تعليق _noteCandidate
-            if (_lineCand) _noteCandidate();
+            _lineEnd();
             _lineReset();
           }
         case _phaseBody:
@@ -484,81 +621,316 @@ class HeaderTracker {
     }
   }
 
-  // مطابقة اسم الترويسة على البايتات بأي حالة، بلا نص
-  bool _candStarts(List<int> name) {
-    if (_candLen < name.length) return false;
-    for (var k = 0; k < name.length; k++) {
-      var b = _cand[k];
-      if (b >= 0x41 && b <= 0x5A) b += 0x20;
-      if (b != name[k]) return false;
-    }
-    return true;
+  // ── هضم القيمة: حالة ثابتة الحجم بلا مخزن ──
+  //
+  // القيمة المنطقية كما يبنيها dart:io: بايتات السطر بعد طرح المسافات
+  // والجدولات البادئة، وكل طيّ مسافةٌ واحدة يليها طرحٌ جديد للبادئ،
+  // ثم تُطرح المسافات والجدولات الختامية. ولأن الختامية لا تُعرف إلا
+  // عند النهاية، تُؤجَّل كل مسافة/جدولة في عدّاد ولا تُلتزم إلا حين
+  // يليها بايت آخر — فما بقي معلّقاً عند النهاية هو الختامي المطروح.
+  //
+  // المطابقة على كلمة واحدة من سبعة أحرف (chunked لـ Transfer-Encoding
+  // وupgrade لـ Connection) بسجلّات إزاحة: آخر سبعة بايتات ملتزمة
+  // (_vRaw)، وآخر ثمانية بايتات ليست بيضاء في معيار trim لدى Dart
+  // (_vNw) مع مواضعها (_vNwPos)، وهذا يكفي لكل مجزئ بلا نسخ.
+  bool _vStart = false; // طرح المسافات البادئة جارٍ
+  bool _vCr = false; // CR رُئي وينتظر LF
+  bool _vBad = false; // CR في وسط السطر: dart:io يرفض الطلب
+  int _vWs = 0; // مسافات/جدولات مؤجلة لم تُلتزم
+  // Content-Length
+  int _clValue = 0;
+  int _clSig = 0;
+  bool _clDigit = false;
+  bool _clWsAfter = false;
+  bool _clBad = false;
+  // الرمز/المقطع الجاري (لكل مجزئ)
+  int _vLen = 0; // البايتات الملتزمة في الرمز الجاري (أو القيمة كلها)
+  int _vSp = 0; // مسافاته وجدولاته الملتزمة (المجزئ القديم)
+  int _vRaw = 0; // آخر سبعة بايتات ملتزمة، مُصغّرة
+  int _vNw = 0; // آخر ثمانية بايتات ليست بيضاء، مُصغّرة
+  int _vNwCount = 0;
+  final List<int> _vNwPos = List<int>.filled(8, 0);
+  bool _vNwGap = false; // بياضٌ بين بايتين غير أبيضين في الرمز
+  bool _vNwWsAfter = false;
+  // حالة مجزئ الإصدارات 3.13 فما بعد: 0 بداية القيمة، 1 داخل رمز،
+  // 2 بعد فاصلة يطرح المسافات
+  int _vTokState = 0;
+  bool _vAny = false; // رمزٌ ما طابق الكلمة
+  bool _vLast = false; // آخر رمز طابق الكلمة (3.13+)
+  bool _vNonEmpty = false; // للقيمة رمزٌ واحد على الأقل (3.13+)
+
+  static const int _wChunked = 0x6368756e6b6564; // "chunked"
+  static const int _wUpgrade = 0x75706772616465; // "upgrade"
+  static const int _mask56 = 0xFFFFFFFFFFFFFF;
+
+  void _valueReset() {
+    _vStart = true;
+    _vCr = false;
+    _vBad = false;
+    _vWs = 0;
+    _clValue = 0;
+    _clSig = 0;
+    _clDigit = false;
+    _clWsAfter = false;
+    _clBad = false;
+    _vTokState = 0;
+    _vAny = false;
+    _vLast = false;
+    _vNonEmpty = false;
+    _tokenReset();
   }
 
-  // قيمة الترويسة المطابقة وحدها تُفك نصاً، بلا CR الختامية
-  String _candValue(int from) {
-    var end = _candLen;
-    if (end > 0 && _cand[end - 1] == 0x0D) end--;
-    return latin1.decode(
-      Uint8List.sublistView(_cand, from, end),
-      allowInvalid: true,
-    );
+  void _tokenReset() {
+    _vLen = 0;
+    _vSp = 0;
+    _vRaw = 0;
+    _vNw = 0;
+    _vNwCount = 0;
+    _vNwGap = false;
+    _vNwWsAfter = false;
   }
 
-  // القرارات الثلاثة نفسها التي كانت _noteHeaderLine تأخذها، على
-  // البايتات — والرابعة (Connection) لأجل معيار ترقية dart:io.
-  // **وعائدها لا يُسرّح شيئاً:** كل حالة لا يفهمها الفاحص هنا هي
-  // حالة يرفضها dart:io ويغلق الاتصال، فلا اتصال يعاد استعماله
-  // ليُقطع خطأً (برهان مصدر SDK بإصدارات CI الثلاثة، أرقام الأسطر
-  // متحقق منها حرفاً على وسمي 3.8.0 و3.13.0 والفرع الرئيسي):
-  // • تكرار Content-Length يرمي — http_parser.dart:
-  //   3.8.0:729-735 · 3.13.0:771-778 · main:772-779
-  // • القيمة غير الرقمية ترمي — http_headers.dart (رميا "Content-Length
-  //   must contain only digits"): 3.8.0:383,387 · 3.13.0:377,391 ·
-  //   main:403,417
-  // • Transfer-Encoding لا ينتهي بـ chunked في طلب يرمي —
-  //   http_parser.dart ("Invalid Transfer-Encoding header"):
-  //   3.13.0:406-414 · main:407-414؛ وفي 3.8.0 يبقى الطلب بلا تأطير
-  //   (القيمة تُقارن كاملة لا بآخر رمز: :740-743) فيقرؤه بلا جسم
-  //   فيفشل في بايتاته التالية ("Invalid request line" :496) ويغلق
-  // • الاسم الذي فيه مسافة: المحلل يرميه من أصله ("Invalid header
-  //   field name" — المسافة ليست رمزاً) — http_parser.dart:
-  //   3.8.0:673 · 3.13.0:716 · main:717؛ ولو مرّ اسم مشوّه لَبقي
-  //   الطلب بلا جسم فبايتاته تسقط "Invalid request line"
-  //   (3.8.0:496 · 3.13.0:539 · main:540). أما سطر "no ContentLength"
-  //   في http_headers.dart (3.8.0:147 · 3.13.0/stable: :145) فهو
-  //   مسار بناء ترويسات HTTP/1.0 بعلامة keep-alive لا مسار قراءة
-  //   الطلب — لم يكن استشهاداً على مسار الطلب
-  // فبقاء الساعة على غير المفهوم آمن، والقطع لا يصيب طلباً سليماً
-  void _noteCandidate() {
-    if (_candStarts(_nCl)) {
-      final value = int.tryParse(_candValue(15).trim());
-      if (value == null || value < 0) return;
-      if (_contentLength != null && _contentLength != value) return;
-      _contentLength = value;
-    } else if (_candStarts(_nTe)) {
-      _te = true;
-      // آخر رمز غير فارغ فحسب — دلالة مجزئ dart:io الأحدث: المجزئ
-      // يرمي القطع الفارغة فالفاصلة الختامية الواحدة ("chunked,")
-      // تجعل آخر رمزه chunked فيقبل الطلب مقطّعاً (3.13.0:
-      // http_parser.dart:786-790 بالمجزئ :1118-1139 · main: :787-791)،
-      // ومطابقته هنا يمنع بقاء الطلب مغلقاً عند الفاحص بينما يخدمه
-      // الخادم جسماً مقطّعاً حياً. والفاصلتان الختاميتان تجعلان آخر
-      // رمز المجزئ قطعةً غير chunked فيرمي الطلب ويغلق — وهنا إن
-      // اختلفت المطابقة فاتجاهها الآمن: اتصال يغلق dart:io بنفسه.
-      // وفي 3.8.0 تُقارن القيمة كاملة (:740-743) فالأخير غير الأخير
-      // أقرب الدلالات إلى الإصدارين الأحدث اللذين يجريهما CI
-      var last = '';
-      for (final piece in _candValue(18).split(',')) {
-        final token = piece.trim();
-        if (token.isNotEmpty) last = token;
-      }
-      _chunked = last.toLowerCase() == 'chunked';
-    } else if (_candStarts(_nCo)) {
-      for (final t in _candValue(11).split(',')) {
-        if (t.trim().toLowerCase() == 'upgrade') _connUpgrade = true;
-      }
+  void _valueFold() {
+    _valueByte(0x20);
+    _vStart = true;
+  }
+
+  // بياضُ trim لدى Dart في نطاق البايت: 9-13 و32 و0x85 و0xA0
+  static bool _dartSpace(int b) =>
+      b == 0x20 || (b >= 0x09 && b <= 0x0D) || b == 0x85 || b == 0xA0;
+
+  // التزام بايت في الرمز الجاري
+  void _commit(int b) {
+    final l = (b >= 0x41 && b <= 0x5A) ? b + 0x20 : b;
+    final pos = _vLen++;
+    if (b == 0x20 || b == 0x09) _vSp++;
+    _vRaw = ((_vRaw << 8) | l) & _mask56;
+    if (_dartSpace(b)) {
+      if (_vNwCount > 0) _vNwWsAfter = true;
+    } else {
+      if (_vNwWsAfter) _vNwGap = true;
+      _vNwWsAfter = false;
+      _vNw = (_vNw << 8) | l;
+      _vNwPos[_vNwCount & 7] = pos;
+      _vNwCount++;
     }
+  }
+
+  // التزام المسافات المؤجلة: العدّادات بكاملها، والسجلات بما يكفي
+  void _commitWs() {
+    final w = _vWs;
+    if (w == 0) return;
+    _vWs = 0;
+    if (w <= 8) {
+      for (var k = 0; k < w; k++) {
+        _commit(0x20);
+      }
+      return;
+    }
+    _vLen += w - 8;
+    _vSp += w - 8;
+    for (var k = 0; k < 8; k++) {
+      _commit(0x20);
+    }
+  }
+
+  void _valueByte(int b) {
+    switch (_kind) {
+      case _kCl:
+        _clByte(b);
+      case _kTe:
+      case _kCo:
+        switch (_mode) {
+          case _mWhole:
+            if (b == 0x20 || b == 0x09) {
+              _vWs++;
+            } else {
+              _commitWs();
+              _commit(b);
+            }
+          case _mOldTokens:
+            if (b == 0x20 || b == 0x09) {
+              _vWs++;
+            } else if (b == 0x2C) {
+              _commitWs();
+              _oldTokenEnd();
+              _tokenReset();
+            } else {
+              _commitWs();
+              _commit(b);
+            }
+          default:
+            _newTokenByte(b);
+        }
+    }
+  }
+
+  // Content-Length: أرقام فحسب بعد الطرح، والمسافة بين رقمين تُفسده
+  void _clByte(int b) {
+    if (b >= 0x30 && b <= 0x39) {
+      if (_clWsAfter) {
+        _clBad = true;
+        return;
+      }
+      final d = b - 0x30;
+      if (_clSig > 0 || d != 0) _clSig++;
+      if (_clSig <= 18) _clValue = _clValue * 10 + d;
+      _clDigit = true;
+    } else if (b == 0x20 || b == 0x09) {
+      // مسافة قبل أي رقم لا تأتي إلا من طيّ (" 5"): يرفضها dart:io
+      if (_clDigit) {
+        _clWsAfter = true;
+      } else {
+        _clBad = true;
+      }
+    } else {
+      _clBad = true;
+    }
+  }
+
+  // أوضاع المجزئ: القيمة كاملة (Transfer-Encoding على 3.8-3.11)، أو
+  // المجزئ القديم (3.8-3.12)، أو المجزئ الجديد (3.13+)
+  static const int _mWhole = 0;
+  static const int _mOldTokens = 1;
+  static const int _mNewTokens = 2;
+
+  int get _mode {
+    if (_dialect == FramingDialect.lastToken) return _mNewTokens;
+    if (_kind == _kTe && _dialect == FramingDialect.exactValue) {
+      return _mWhole;
+    }
+    return _mOldTokens;
+  }
+
+  // مقطع المجزئ القديم بين فاصلتين: رمزه r[k..m) حيث k عدد مسافاته
+  // وجدولاته كلها (المجزئ يزيح بدايته مع كل مسافة)، فـ Connection
+  // يطابق upgrade حرفاً بلا قصّ، وTransfer-Encoding (3.12) يطابق
+  // chunked بعد trim
+  void _oldTokenEnd() {
+    final k = _vSp;
+    final m = _vLen;
+    if (_kind == _kCo) {
+      if (m - k == 7 && _vRaw == _wUpgrade) _vAny = true;
+      return;
+    }
+    if (_nwExactly7From(k)) _vAny = true;
+  }
+
+  // هل البايتات غير البيضاء في المواضع >= from سبعةٌ متجاورة تكتب
+  // chunked؟
+  bool _nwExactly7From(int from) {
+    final c = _vNwCount;
+    if (c < 7) return false;
+    final first = _vNwPos[(c - 7) & 7];
+    final last = _vNwPos[(c - 1) & 7];
+    if (first < from) return false;
+    if (c > 7 && _vNwPos[(c - 8) & 7] >= from) return false;
+    if (last - first != 6) return false;
+    return (_vNw & _mask56) == _wChunked;
+  }
+
+  // المجزئ الجديد (3.13+): الرمز يبدأ بأول بايت غير مسافة بعد الفاصلة
+  // - وأول بايت يدخله بلا شرط ولو كان فاصلة - ويمتد إلى الفاصلة التالية،
+  // وتُقصّ مسافاته الختامية. وفي بداية القيمة لا طرح (القيمة مقصوصة
+  // عنده)، فمسافة الطيّ البادئة تدخل الرمز
+  void _newTokenByte(int b) {
+    final ws = b == 0x20 || b == 0x09;
+    switch (_vTokState) {
+      case 0:
+        if (ws) {
+          _vWs++;
+          return;
+        }
+        _vTokState = 1;
+        _commitWs();
+        _commit(b);
+      case 2:
+        if (ws) return;
+        _vTokState = 1;
+        _tokenReset();
+        _commit(b);
+      default:
+        if (b == 0x2C) {
+          _vWs = 0;
+          _newTokenEnd();
+          _vTokState = 2;
+        } else if (ws) {
+          _vWs++;
+        } else {
+          _commitWs();
+          _commit(b);
+        }
+    }
+  }
+
+  void _newTokenEnd() {
+    _vNonEmpty = true;
+    if (_kind == _kCo) {
+      if (_vLen == 7 && _vRaw == _wUpgrade) _vAny = true;
+      return;
+    }
+    _vLast = _vNwCount == 7 && !_vNwGap && (_vNw & _mask56) == _wChunked;
+  }
+
+  // حسم القيمة المعلّقة: آخر ما يُطابق محلل dart:io عند انتهاء ترويسة
+  // (http_parser.dart: 3.8.0:706-770 · 3.12.0:717-790 · 3.13.0:
+  // 749-819 · 3.14.1 مثله)
+  void _finalizePending() {
+    final kind = _pendKind;
+    _pendKind = _kNone;
+    if (kind == _kNone || _vBad) return;
+    final saved = _kind;
+    _kind = kind;
+    switch (kind) {
+      case _kCl:
+        _noteContentLength();
+      case _kTe:
+        _te = true;
+        switch (_mode) {
+          case _mWhole:
+            // 3.8-3.11: القيمة كاملة تُقارن بـ chunked، والعلم لا يُعاد
+            // أبداً (سطر لاحق لا يمحوه)
+            _vWs = 0;
+            if (_vLen == 7 && _vRaw == _wChunked) _chunked = true;
+          case _mOldTokens:
+            // 3.12: أي رمز chunked يكفي، والعلم لا يُعاد
+            _vWs = 0;
+            _oldTokenEnd();
+            if (_vAny) _chunked = true;
+          default:
+            // 3.13+: آخر رمز في آخر سطر له رموز، وقيمة فارغة لا تغيّر
+            if (_vTokState == 1) {
+              _vWs = 0;
+              _newTokenEnd();
+            }
+            if (_vNonEmpty) _chunked = _vLast;
+        }
+      case _kCo:
+        if (_mode == _mOldTokens) {
+          _vWs = 0;
+          _oldTokenEnd();
+        } else if (_vTokState == 1) {
+          _vWs = 0;
+          _newTokenEnd();
+        }
+        if (_vAny) _connUpgrade = true;
+    }
+    _kind = saved;
+  }
+
+  // Content-Length صالح عند dart:io: غير فارغ، أرقام فحسب، وعلى 3.13+
+  // أقل من 16 رقماً معنوياً ("Content-Length too large")، وعلى ما قبلها
+  // ما يتسع له int.parse (حدّنا 18 رقماً معنوياً، وما فوقه لا يُخدم
+  // أصلاً تحت سقوف الجسم). وفي الجيلين الأقدمين العدد الآتي بعد
+  // Transfer-Encoding لا يُضاف إلى الترويسات فلا يؤطّر شيئاً
+  void _noteContentLength() {
+    if (!_clDigit || _clBad) return;
+    final limit = _dialect == FramingDialect.lastToken ? 15 : 18;
+    if (_clSig > limit) return;
+    if (_te && _dialect != FramingDialect.lastToken) return;
+    final value = _clValue;
+    if (_contentLength != null && _contentLength != value) return;
+    _contentLength = value;
   }
 
   static const List<int> _nCl = [
@@ -576,7 +948,6 @@ class HeaderTracker {
     103,
     116,
     104,
-    58,
   ];
   static const List<int> _nTe = [
     116,
@@ -596,7 +967,6 @@ class HeaderTracker {
     105,
     110,
     103,
-    58,
   ];
   static const List<int> _nCo = [
     99,
@@ -609,7 +979,6 @@ class HeaderTracker {
     105,
     111,
     110,
-    58,
   ];
 
   void _headersComplete() {
@@ -626,21 +995,22 @@ class HeaderTracker {
       _awaitingFirstByte = false;
       return;
     }
-    if (_te && !_chunked) {
-      // TE لا ينتهي بـ chunked في طلب: dart:io يرفضه ويغلق (برهان
-      // _noteCandidate) — البقاء مغلقاً لا تسريح
-      _cycleEnded();
-      return;
-    }
     if (_chunked) {
-      // الجسم المقطّع يُتتبع بقواعده إلى نهاية الدورة فلا تسريح،
-      // وحدها الجسم المعلن بالعدد هو الذي يُعدّ
+      // الجسم المقطّع يُتتبع بقواعده إلى نهاية الدورة فلا تسريح
       _phase = _phaseChunked;
       _ck = 0;
       _ckSize = 0;
       _ckDigits = false;
       return;
     }
+    if (_te && _dialect == FramingDialect.lastToken) {
+      // 3.13+: TE لا ينتهي بـ chunked في طلب يرميه dart:io ويغلق
+      // (http_parser.dart 3.13.0:405-414) — البقاء مغلقاً لا تسريح
+      _cycleEnded();
+      return;
+    }
+    // ما قبل 3.13: TE غير chunked لا يُرفض، والطلب يُؤطَّر بـ
+    // Content-Length إن سبق أول TE وإلا فبلا جسم
     final length = _contentLength ?? 0;
     if (length > 0) {
       _bodyLeft = length;
@@ -657,6 +1027,7 @@ class HeaderTracker {
     _bodyLeft = 0;
     _connUpgrade = false;
     _te = false;
+    _pendKind = _kNone;
     _awaitingFirstByte = true;
   }
 }
