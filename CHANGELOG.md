@@ -119,7 +119,9 @@
   Each cut is counted in `BridgeCounters.headerDeadlineCuts` (new,
   additive) and reported by one throttled `network` warning line - a
   connection that closes on its own or is closed by the server for any
-  other reason is never counted.
+  other reason is never counted. A chunked body is followed with
+  `dart:io`'s exact chunk grammar (an empty size line reads as zero, no
+  trailers after the zero chunk).
   On the TLS transport the deadline rides inside the delivered socket,
   which stays a `SecureSocket`: a handler reads `requestedUri.scheme`
   as `https`. On Dart 3.8.0 the parser refuses a `Transfer-Encoding`

@@ -82,6 +82,17 @@ final List<_Case> _cases = [
     _a: 'chunked',
     _l: 'chunked',
   }),
+  // Content-Length مكرر - مساوٍ أو مخالف: dart:io يرفض الطلب ويغلق
+  _Case(
+    'CL twice, equal',
+    'Content-Length: 5\r\nContent-Length: 5',
+    _all('none'),
+  ),
+  _Case(
+    'CL twice, different',
+    'Content-Length: 5\r\nContent-Length: 9',
+    _all('none'),
+  ),
   // سطرا TE: chunked ثم gzip
   _Case(
     'TE chunked then TE gzip',

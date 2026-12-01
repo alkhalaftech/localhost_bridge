@@ -247,14 +247,20 @@ class HeaderTracker {
   // (الجيلان الأقدمان لا يضيفان العدد الآتي بعده)
   bool _connUpgrade = false;
   bool _te = false;
-  // قواعد الجسم المقطّع كما يقرؤها dart:io: حجم ست عشري ثم امتداد
-  // منقوط بفاصلة منقوطة ثم CRLF ثم البيانات ثم CRLF، إلى قطعة الصفر،
-  // ثم ترويسات ختامية، ثم سطر فارغ، فنهاية الدورة
-  int _ck = 0;
+  // قواعد الجسم المقطّع كما يقرؤها dart:io: حجم ست عشري (قد يكون
+  // فارغاً فيُقرأ صفراً) ثم امتداد بعد فاصلة منقوطة ثم [CR]LF ثم
+  // البيانات ثم [CR]LF، إلى قطعة الصفر، ثم CR* LF فنهاية الدورة - بلا
+  // ترويسات ختامية
+  int _ck = _ckSizeDigits;
   int _ckSize = 0;
-  bool _ckDigits = false;
   int _ckLeft = 0;
-  int _ckLine = 0;
+  static const int _ckSizeDigits = 0;
+  static const int _ckExtension = 1;
+  static const int _ckData = 2;
+  static const int _ckAfterData = 3;
+  static const int _ckAfterZero = 4;
+  static const int _ckSizeLf = 5;
+  static const int _ckAfterDataLf = 6;
   // ── الساعة ──
 
   // المؤقت كسول واحد لكل اتصال: التسليح يخزّن موعداً مطلقاً وينشئ
@@ -557,63 +563,69 @@ class HeaderTracker {
     }
   }
 
-  // قواعد الجسم المقطّع كما يقرؤها dart:io: حجم ست عشري (أرقام و
-  // a-f بأي حالة) ثم امتداد منقوط بفاصلة منقوطة ثم CRLF ثم البيانات
-  // ثم CRLF، وهكذا إلى قطعة حجمها صفر، ثم ترويسات ختامية، ثم سطر
-  // فارغ، فنهاية الدورة. وبايت خارج القواعد يجعل dart:io يفشل الطلب
-  // ويغلق الاتصال، فيعود الفاحص إلى طور الترويسات مغلقاً — ولا
-  // تسريح
+  // قواعد الجسم المقطّع كما يقرؤها dart:io حالةً بحالة (http_parser:
+  // CHUNK_SIZE وCHUNK_SIZE_EXTENSION وCHUNK_SIZE_ENDING وCHUNK_SIZE_
+  // STARTING_CR/STARTING وCHUNKED_BODY_DONE_CR/DONE): حجم ست عشري لا
+  // يتجاوز 0x7FFFFFFF، وسطر حجم فارغ يُقرأ صفراً، وCR لا يليه إلا LF،
+  // وبعد قطعة الصفر CR* ثم LF وحده - لا ترويسات ختامية. وبايت خارج القواعد
+  // يجعل dart:io يفشل الطلب ويغلق الاتصال، فيعود الفاحص إلى طور
+  // الترويسات مغلقاً - ولا تسريح
   int _trackChunked(Uint8List chunk, int i, int n) {
     while (i < n && _phase == _phaseChunked) {
       final b = chunk[i];
       switch (_ck) {
-        case 0:
+        case _ckSizeDigits:
           i++;
           final h = b | 0x20;
           if (b >= 0x30 && b <= 0x39) {
             _ckSize = _ckSize * 16 + (b - 0x30);
-            _ckDigits = true;
           } else if (h >= 0x61 && h <= 0x66) {
             _ckSize = _ckSize * 16 + (h - 0x61 + 10);
-            _ckDigits = true;
           } else if (b == 0x3B) {
-            _ck = 1;
+            _ck = _ckExtension;
           } else if (b == 0x0D) {
-            // CR قبل LF: لا حال
-          } else if (b == 0x0A && _ckDigits) {
+            _ck = _ckSizeLf;
+          } else if (b == 0x0A) {
             _ckEndSize();
           } else {
             _cycleEnded();
           }
           if (_ckSize > 0x7FFFFFFF) _cycleEnded();
-        case 1:
+        case _ckExtension:
           i++;
-          if (b == 0x0A) _ckEndSize();
-        case 2:
+          if (b == 0x0D) {
+            _ck = _ckSizeLf;
+          } else if (b == 0x0A) {
+            _ckEndSize();
+          }
+        case _ckSizeLf:
+          i++;
+          if (b == 0x0A) {
+            _ckEndSize();
+          } else {
+            _cycleEnded();
+          }
+        case _ckData:
           final take = (n - i) < _ckLeft ? (n - i) : _ckLeft;
           _ckLeft -= take;
           i += take;
-          if (_ckLeft == 0) _ck = 3;
-        case 3:
+          if (_ckLeft == 0) _ck = _ckAfterData;
+        case _ckAfterData:
+        case _ckAfterDataLf:
           i++;
           if (b == 0x0A) {
-            _ck = 0;
+            _ck = _ckSizeDigits;
             _ckSize = 0;
-            _ckDigits = false;
-          } else if (b != 0x0D) {
+          } else if (b == 0x0D && _ck == _ckAfterData) {
+            _ck = _ckAfterDataLf;
+          } else {
             _cycleEnded();
           }
-        case 4:
+        case _ckAfterZero:
           i++;
-          if (b == 0x0A) {
-            if (_ckLine == 0) {
-              _cycleEnded();
-            } else {
-              _ckLine = 0;
-            }
-          } else if (b != 0x0D || _ckLine > 0) {
-            _ckLine++;
-          }
+          // CHUNKED_BODY_DONE_CR يقبل CR مكرراً قبل LF؛ وLF نهاية الطلب،
+          // وغيرهما خطأ يغلق به dart:io الاتصال - كلاهما ينهي الدورة
+          if (b != 0x0D) _cycleEnded();
       }
     }
     return i;
@@ -621,10 +633,9 @@ class HeaderTracker {
 
   void _ckEndSize() {
     if (_ckSize == 0) {
-      _ck = 4;
-      _ckLine = 0;
+      _ck = _ckAfterZero;
     } else {
-      _ck = 2;
+      _ck = _ckData;
       _ckLeft = _ckSize;
     }
   }
@@ -651,6 +662,7 @@ class HeaderTracker {
   bool _clDigit = false;
   bool _clWsAfter = false;
   bool _clBad = false;
+  bool _clDup = false;
   // الرمز/المقطع الجاري (لكل مجزئ)
   int _vLen = 0; // البايتات الملتزمة في الرمز الجاري (أو القيمة كلها)
   int _vSp = 0; // مسافاته وجدولاته الملتزمة (المجزئ القديم)
@@ -937,7 +949,12 @@ class HeaderTracker {
     if (_clSig > limit) return;
     if (_te && _dialect != FramingDialect.lastToken) return;
     final value = _clValue;
-    if (_contentLength != null && _contentLength != value) return;
+    // Content-Length ثانٍ - مساوٍ أو مخالف - يرفض به dart:io الطلب ويغلق
+    // (مُشاهَد على 3.8 و3.12 و3.14): لا تأطير، والدورة تنتهي
+    if (_contentLength != null) {
+      _clDup = true;
+      return;
+    }
     _contentLength = value;
   }
 
@@ -993,6 +1010,10 @@ class HeaderTracker {
     // مُنهي الترويسات: ساعة القبول تنتهي هنا بنزع العلم دون إلغاء،
     // وطور الجسم له حده القائم
     _disarm();
+    if (_clDup) {
+      _cycleEnded();
+      return;
+    }
     if (_connUpgrade) {
       // ترقية dart:io وحدها تُسرّح: Connection يحمل الرمز upgrade
       // (http_parser.dart: 3.8.0:751-759 · 3.13.0:795-808 · main:
@@ -1006,9 +1027,8 @@ class HeaderTracker {
     if (_chunked) {
       // الجسم المقطّع يُتتبع بقواعده إلى نهاية الدورة فلا تسريح
       _phase = _phaseChunked;
-      _ck = 0;
+      _ck = _ckSizeDigits;
       _ckSize = 0;
-      _ckDigits = false;
       return;
     }
     if (_te && _dialect == FramingDialect.lastToken) {
@@ -1031,6 +1051,7 @@ class HeaderTracker {
   void _cycleEnded() {
     _phase = _phaseHeaders;
     _contentLength = null;
+    _clDup = false;
     _chunked = false;
     _bodyLeft = 0;
     _connUpgrade = false;
