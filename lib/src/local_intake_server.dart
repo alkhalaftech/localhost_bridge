@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'bridge_config.dart';
 import 'bridge_telemetry.dart';
+import 'guarded_telemetry.dart';
 import 'intake_invariants.dart';
 import 'intake_protection.dart';
 import 'intake_rejections.dart';
@@ -169,6 +170,7 @@ class BridgeCounters {
     required this.tlsSocketsCut,
     required this.tlsHandshakesDelivered,
     required this.headerDeadlineCuts,
+    required this.telemetrySinkFailures,
     required this.rejectionsByCode,
     required this.protocolShapeRejections,
     required this.pairingRejections,
@@ -230,6 +232,13 @@ class BridgeCounters {
   /// connection that closes on its own, or that the server closes for
   /// any other reason, is never counted here.
   final int headerDeadlineCuts;
+
+  /// Calls into the host's [BridgeTelemetry] that threw (or whose
+  /// `measure` failed) since the server was built. The contract asks a
+  /// sink never to throw; when one does, the line is dropped, the request
+  /// still gets its reply and `start` still binds, and the throw is only
+  /// counted here.
+  final int telemetrySinkFailures;
 
   /// Every rejection answered since the server was built, by wire code -
   /// counted at the single reply exit, so no path can bypass the tally.
@@ -734,6 +743,15 @@ class LocalIntakeServer {
   /// muted; pass your own sink to route the lines elsewhere.
   final BridgeTelemetry telemetry;
 
+  // كل نداء داخلي يمر عبر الحارس: مصرف يرمي لا يترك طلباً بلا رد ولا
+  // يُفشل start، وكل رمية تُعدّ في telemetrySinkFailures
+  // SilentTelemetry بنوعه الدقيق لا يفعل شيئاً ولا يرمي، فيُستعمل كما هو
+  // بلا كلفة الحارس على كل طلب؛ وأي صنف مشتق أو مصرف مضيف يُحرس
+  late final BridgeTelemetry _tel = telemetry.runtimeType == SilentTelemetry
+      ? telemetry
+      : GuardedTelemetry(telemetry, onFailure: () => _telemetrySinkFailures++);
+  int _telemetrySinkFailures = 0;
+
   /// Correlation-id generator - the host may pass its own; the default is
   /// the internal secure-random generator below, so the host passes
   /// nothing to get unique ids. Only requests that carry no
@@ -1109,6 +1127,7 @@ class LocalIntakeServer {
     tlsSocketsCut: _tlsSocketsCut,
     tlsHandshakesDelivered: _tlsHandshakesDelivered,
     headerDeadlineCuts: _headerDeadlineCuts,
+    telemetrySinkFailures: _telemetrySinkFailures,
     rejectionsByCode: Map.unmodifiable(Map<String, int>.of(_rejectionsByCode)),
     protocolShapeRejections: _protocolShapeRejections,
     pairingRejections: _pairingRejections,
@@ -1397,7 +1416,7 @@ class LocalIntakeServer {
         'rejecting before invoking another',
       );
       if (line != null) {
-        telemetry.warn(line, category: BridgeCategory.network);
+        _tel.warn(line, category: BridgeCategory.network);
       }
       return HostFeedResult._(
         command: null,
@@ -1644,7 +1663,7 @@ class LocalIntakeServer {
       'headers within ${effectiveHeaderTimeout.inMilliseconds} ms — cut',
     );
     if (line != null) {
-      telemetry.warn(line, category: BridgeCategory.network);
+      _tel.warn(line, category: BridgeCategory.network);
     }
   }
 
@@ -1658,7 +1677,7 @@ class LocalIntakeServer {
       'the cap of $cap — cutting the new socket',
     );
     if (line != null) {
-      telemetry.warn(line, category: BridgeCategory.network);
+      _tel.warn(line, category: BridgeCategory.network);
     }
   }
 
@@ -1671,7 +1690,7 @@ class LocalIntakeServer {
       '$cap — cutting the new socket',
     );
     if (line != null) {
-      telemetry.warn(line, category: BridgeCategory.network);
+      _tel.warn(line, category: BridgeCategory.network);
     }
   }
 
@@ -1685,7 +1704,7 @@ class LocalIntakeServer {
     required List<int> fallbacks,
     required bool resuming,
   }) {
-    return telemetry.measure<int>('intake.start', () async {
+    return _tel.measure<int>('intake.start', () async {
       // فراغ جارٍ: البدء ينتظر تخلّي الجيل القديم كاملاً (مقاعده
       // ويتاماه) قبل الربط — جيلان يتشاركان عدّاد المقاعد يجعلان
       // طلبات الجيل الجديد تُرد 503 بلا انشغال حقيقي. بلا ميزانية
@@ -1746,7 +1765,7 @@ class LocalIntakeServer {
           if (_pausedPort != null) {
             _pausedPort = null;
           }
-          telemetry.info(
+          _tel.info(
             'intake listening on 127.0.0.1:$_port'
             '${_serverV6 != null ? ' and [::1]:$_port' : ''}'
             '${_serverUnix != null ? ' and unix socket '
@@ -1807,7 +1826,7 @@ class LocalIntakeServer {
             }
             await orphanPlainFeedUnix?.close();
           }
-          telemetry.warn(
+          _tel.warn(
             'port $candidate unavailable (${e.runtimeType}), '
             'trying fallback',
             category: BridgeCategory.network,
@@ -1872,7 +1891,7 @@ class LocalIntakeServer {
           ipv6Loopback: true,
         );
       } catch (e) {
-        telemetry.warn(
+        _tel.warn(
           'the optional ::1 listener failed to bind ($_port): '
           '${e.runtimeType} — continuing on 127.0.0.1 alone',
           category: BridgeCategory.network,
@@ -1932,7 +1951,7 @@ class LocalIntakeServer {
     // واحدة بمرصده هو مع طريق الوصل، أما الافتراضية فبُنيت
     // بمرصد الخادم نفسه فلا تحذير عليها.
     if (protection.telemetry == null) {
-      telemetry.warn(
+      _tel.warn(
         'intake protection carries no telemetry — its security log '
         'is muted; pass the same telemetry to '
         'IntakeProtection(telemetry: ...) that you gave the server',
@@ -1948,7 +1967,7 @@ class LocalIntakeServer {
       listener.idleTimeout = config.idleTimeout;
       listener.listen(
         _handle,
-        onError: (Object error) => telemetry.error(
+        onError: (Object error) => _tel.error(
           'intake server error',
           error: error,
           category: BridgeCategory.network,
@@ -2222,7 +2241,7 @@ class LocalIntakeServer {
           // الإعلان لا الصمت: قنوات لم تحسم إغلاقها حتى عودة الإيقاف —
           // dart:io لا يكشف مقبس القناة المرفوع بلا واجهة قطع قسري،
           // فالعدّ الصاخب هو الحقيقة الكاملة المتاحة
-          telemetry.warn(
+          _tel.warn(
             'intake stopped with $stragglers websocket channel(s) still '
             'closing past the deadline',
             category: BridgeCategory.network,
@@ -2293,7 +2312,7 @@ class LocalIntakeServer {
       _activeOrphans = 0;
       final stillWorking = _activeOrphans + _retiredOrphans;
       if (timedOut || stillWorking > 0) {
-        telemetry.warn(
+        _tel.warn(
           'intake stopped with $stillWorking orphan handler(s) still '
           'running',
           category: BridgeCategory.network,
@@ -2368,7 +2387,7 @@ class LocalIntakeServer {
       try {
         callback();
       } catch (e, s) {
-        telemetry.error(
+        _tel.error(
           'onOrphanSettled callback threw - contained, the drain keeps '
           'its course',
           error: e,
@@ -2812,7 +2831,7 @@ class LocalIntakeServer {
           'X-Bridge-Token',
         );
         if (line != null) {
-          telemetry.warn(line, category: BridgeCategory.security);
+          _tel.warn(line, category: BridgeCategory.security);
         }
       }
       // سقف طول ترويسة التوكن: القيمة المبالغ فيها تبلغ المقارنة
@@ -2980,7 +2999,7 @@ class LocalIntakeServer {
             'cap of $openConnectionCap — rejecting',
           );
           if (line != null) {
-            telemetry.warn(line, category: BridgeCategory.network);
+            _tel.warn(line, category: BridgeCategory.network);
           }
           response.headers.set(
             'X-Correlation-Id',
@@ -3028,7 +3047,7 @@ class LocalIntakeServer {
           'intake busy: $_activeRequests concurrent requests — rejecting',
         );
         if (line != null) {
-          telemetry.warn(line, category: BridgeCategory.network);
+          _tel.warn(line, category: BridgeCategory.network);
         }
         final busyOrigin = _firstHeader(request, 'Origin');
         // الرفض يحمل معرف ارتباط ككل رد آخر — الانشغال كذلك: الصفحة
@@ -3071,7 +3090,7 @@ class LocalIntakeServer {
           '(cap ${config.maxSeatsPerOrigin}) — rejecting',
         );
         if (line != null) {
-          telemetry.warn(line, category: BridgeCategory.network);
+          _tel.warn(line, category: BridgeCategory.network);
         }
         response.headers.set(
           'X-Correlation-Id',
@@ -3119,7 +3138,7 @@ class LocalIntakeServer {
       // شبكة الأمان: أي استثناء ناجٍ يرى ردا ويُغلق الاتصال
       // لا مقبس معلق أبدا. قد يكون الرد أُغلق قبلا فتفشل الكتابة الثانية؛
       // وتبقى محاولة الإغلاق قائمة في كل الأحوال.
-      telemetry.error(
+      _tel.error(
         'intake handler crashed',
         error: error,
         stackTrace: stack,
@@ -3162,7 +3181,7 @@ class LocalIntakeServer {
     // الاستقبال إلى الرد. العلم يرافق المهلة الكلية: يظل حياً في طور
     // ما قبل المعالج ويُطفأ عند استدعاء onCommand (أدناه)
     var totalDeadlineLive = true;
-    final work = telemetry.measure<void>(
+    final work = _tel.measure<void>(
       'intake.handleRequest',
       () async {
         try {
@@ -3250,7 +3269,7 @@ class LocalIntakeServer {
               'handler; commands belong on "/"',
             );
             if (line != null) {
-              telemetry.warn(line, category: BridgeCategory.network);
+              _tel.warn(line, category: BridgeCategory.network);
             }
           }
 
@@ -3499,7 +3518,7 @@ class LocalIntakeServer {
               'running — rejecting before invoking another',
             );
             if (line != null) {
-              telemetry.warn(line, category: BridgeCategory.network);
+              _tel.warn(line, category: BridgeCategory.network);
             }
             await _replyRejection(
               response,
@@ -3649,7 +3668,7 @@ class LocalIntakeServer {
                 '400..499 — ignored, the failure answers 500',
               );
               if (line != null) {
-                telemetry.warn(line, category: BridgeCategory.network);
+                _tel.warn(line, category: BridgeCategory.network);
               }
             }
           }
@@ -3668,7 +3687,7 @@ class LocalIntakeServer {
             bodyFullyRead: true,
           );
         } catch (error, stack) {
-          telemetry.error(
+          _tel.error(
             'intake handler crashed',
             error: error,
             stackTrace: stack,
@@ -3736,7 +3755,7 @@ class LocalIntakeServer {
           'started ($effectiveTimeout) — connection cut',
         );
         if (line != null) {
-          telemetry.warn(line, category: BridgeCategory.network);
+          _tel.warn(line, category: BridgeCategory.network);
         }
         await Future<void>.delayed(_totalCutYield);
         if (settled) return;
@@ -4007,7 +4026,7 @@ class LocalIntakeServer {
       'literal code',
     );
     if (line != null) {
-      telemetry.warn(line, category: BridgeCategory.security);
+      _tel.warn(line, category: BridgeCategory.security);
     }
     try {
       // الإطار نصي حصراً: رسالة القناة String تصل طرف dart:io إطار
@@ -4104,7 +4123,7 @@ class LocalIntakeServer {
         'cap of $_wsPreauthPoolCap — rejecting',
       );
       if (line != null) {
-        telemetry.warn(line, category: BridgeCategory.network);
+        _tel.warn(line, category: BridgeCategory.network);
       }
       response.headers.set(
         'X-Correlation-Id',
@@ -4130,7 +4149,7 @@ class LocalIntakeServer {
         'one sender (cap $_wsPreauthOriginCap) — rejecting',
       );
       if (line != null) {
-        telemetry.warn(line, category: BridgeCategory.network);
+        _tel.warn(line, category: BridgeCategory.network);
       }
       response.headers.set(
         'X-Correlation-Id',
@@ -4307,7 +4326,7 @@ class LocalIntakeServer {
               'refused the declared frame length',
             );
             if (line != null) {
-              telemetry.warn(line, category: BridgeCategory.security);
+              _tel.warn(line, category: BridgeCategory.security);
             }
           }
           if (!firstMessage.isCompleted) {
@@ -4628,7 +4647,7 @@ class LocalIntakeServer {
         'rejecting before invoking another',
       );
       if (line != null) {
-        telemetry.warn(line, category: BridgeCategory.network);
+        _tel.warn(line, category: BridgeCategory.network);
       }
       return _wsReplyOnce(
         ws,
@@ -5065,7 +5084,7 @@ class LocalIntakeServer {
         'intake handler timeout — seat released, late result ignored',
       );
       if (line != null) {
-        telemetry.warn(line, category: BridgeCategory.network);
+        _tel.warn(line, category: BridgeCategory.network);
       }
       return (null, true);
     }
@@ -5534,7 +5553,7 @@ class LocalIntakeServer {
           host == '[::1]' ||
           (asAddress != null && asAddress.isLoopback);
       if (host.isNotEmpty && !isLocal) {
-        telemetry.warn(
+        _tel.warn(
           'extraHosts entry "$host" is not a loopback literal — listing it '
           'opts that one name out of the DNS-rebinding guard; make sure it '
           'resolves to this machine and you control it',
@@ -5736,7 +5755,7 @@ class LocalIntakeServer {
         _lastCidWarnMs = now;
         final suppressed = _suppressedCidWarns;
         _suppressedCidWarns = 0;
-        telemetry.warn(
+        _tel.warn(
           'intake correlation id rejected (length '
           '${incoming.length}${suppressed > 0 ? ", +$suppressed more suppressed" : ""}) '
           '— replaced with a generated one',

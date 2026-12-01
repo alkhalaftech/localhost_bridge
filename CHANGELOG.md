@@ -127,6 +127,18 @@
   as `https`. On Dart 3.8.0 the parser refuses a `Transfer-Encoding`
   whose value is not exactly `chunked` and closes the connection; on
   Dart 3.13 and later it reads the value's last comma piece.
+- Behavior: a host telemetry sink that throws no longer breaks the
+  wire. Every call into `BridgeTelemetry` is now made through an
+  internal guard: a throwing `info`/`warn`/`error` line is dropped, a
+  failing `measure` still runs its body exactly once and returns the
+  body's own result, and each contained throw is counted in the new
+  additive `BridgeCounters.telemetrySinkFailures`. Before this, a
+  request whose path emitted a warning (a non-root path, a malformed
+  correlation id) was left without any reply until the client gave up,
+  the safety net's own error line threw into the zone, and `start()`
+  failed with no listener when the sink threw on the listening line or
+  in `measure`; now `start()` binds and every request is answered. The
+  `IntakeProtection` security lines are guarded the same way.
 - API: `BridgeConfig.maxOpenConnections` - an optional hard
   ceiling on open connections (`dart:io` never bounds them): a request
   arriving while more sockets than the cap are open answers `503`, and

@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'bridge_telemetry.dart';
 import 'digest.dart';
+import 'guarded_telemetry.dart';
 
 /// The host's answer to an unknown-origin question. [allowAlways] and
 /// [reject] are remembered for the session, [allowOnce] grants a single
@@ -659,6 +660,12 @@ class IntakeProtection {
   /// never drops behavior.
   final BridgeTelemetry? telemetry;
 
+  // المصرف محروس: سطر يرمي يُسقط ولا يكسر قرار القبول
+  late final BridgeTelemetry? _tel = switch (telemetry) {
+    final BridgeTelemetry sink => GuardedTelemetry(sink, onFailure: () {}),
+    null => null,
+  };
+
   OriginPolicy _policy = const OriginPolicy();
   List<String> _allowed = const [];
   String _token = '';
@@ -1102,7 +1109,7 @@ class IntakeProtection {
     if (existing != null && existing.digest != digest) {
       // التصادم عملياً مستحيل (64 مدخلاً على فضاء 64 بتاً) — لكن الفشل
       // الصاخب أفضل من حفظ ربط غامض
-      telemetry?.error(
+      _tel?.error(
         'pairing id collision on issue - refusing this pairing loudly',
         category: BridgeCategory.security,
       );
@@ -1155,7 +1162,7 @@ class IntakeProtection {
       if (record != null) _pairingIdIndex.remove(record.pairingId);
     }
     if (dead.isNotEmpty) {
-      telemetry?.warn(
+      _tel?.warn(
         'paired origin revoked: every binding of this origin is dead '
         '— its page must pair again',
         category: BridgeCategory.security,
@@ -1372,7 +1379,7 @@ class IntakeProtection {
     try {
       work = body();
     } catch (e) {
-      telemetry?.warn(
+      _tel?.warn(
         'pairing save hook threw synchronously (origin='
         '${originForLog(origin) ?? 'none'}) — the binding is live in '
         'memory; the host storage missed it',
@@ -1383,7 +1390,7 @@ class IntakeProtection {
     if (work != null) {
       unawaited(
         work.catchError((Object e) {
-          telemetry?.warn(
+          _tel?.warn(
             'pairing save hook failed (origin='
             '${originForLog(origin) ?? 'none'}) — the binding is live in '
             'memory; the host storage missed it: $e',
@@ -1641,7 +1648,7 @@ class IntakeProtection {
     final configuredBytes = utf8.encode(_token).length;
     if (configuredBytes > _tokenComparePad) {
       // تحذير إعداد لا رفض طلب — لا يلوث عدّاد المرفوضات
-      telemetry?.warn(
+      _tel?.warn(
         'bridge token length $tokenBytes bytes (UTF-8) exceeds the '
         'comparison pad ($_tokenComparePad) — the whole token is still '
         'compared, but every extra byte widens the fixed-time loop; '
@@ -1651,7 +1658,7 @@ class IntakeProtection {
     }
     if (effectivePolicy.allowAllHardened) {
       // الخيار الفاضح لا يُفعَّل بصمت
-      telemetry?.warn(
+      _tel?.warn(
         'intake policy: allow-all-hardened is ACTIVE'
         '${effectivePolicy.reportOnly ? ' (report-only)' : ''} — every HTTPS '
         'page reaching this host may send commands (hardened: origin, fetch '
@@ -1763,7 +1770,7 @@ class IntakeProtection {
       // مدخل كامل بمخطط http: يقبل حرفيا (يحمل مخططه) لكنه شبه ميت
       // خارج localhost — ينذر كمدخل المسار الميت
       if (raw.startsWith('http://')) {
-        telemetry?.warn(
+        _tel?.warn(
           'allowlist entry "$raw" uses http:// — only safe for '
           'localhost development; use the bare host or https:// for '
           'public portals',
@@ -1772,7 +1779,7 @@ class IntakeProtection {
       }
       final bareOrigin = _bareOrigin.hasMatch(raw);
       if (raw.contains('/') && !bareOrigin) {
-        telemetry?.warn(
+        _tel?.warn(
           'allowlist entry "$raw" contains a path — Origin never carries '
           'one, so this entry will never match. Enter the full origin '
           '(https://host) or the bare host alone',
@@ -1789,7 +1796,7 @@ class IntakeProtection {
             .where((l) => l.isNotEmpty)
             .length;
         if (labels <= 2) {
-          telemetry?.warn(
+          _tel?.warn(
             'allowlist entry "$raw" matches every subdomain of a broad '
             'root — prefer the explicit hosts you need',
             category: BridgeCategory.security,
@@ -1830,7 +1837,7 @@ class IntakeProtection {
         savedMode == null || savedMode == 'allowlist' || savedMode == 'token';
     if (!known) {
       _countRejection();
-      telemetry?.warn(
+      _tel?.warn(
         'saved intake mode "$savedMode" is unknown ("open" was removed '
         'in the policy rework) — falling back to the closed default and '
         'recording the incident, never silently widening access',
@@ -1844,7 +1851,7 @@ class IntakeProtection {
     var effectiveToken = token;
     if (savedTokenBytes > 0 && savedTokenBytes < _minTokenBytes) {
       effectiveToken = '';
-      telemetry?.warn(
+      _tel?.warn(
         'saved bridge token is short ($savedTokenBytes bytes) and stays '
         'inert - the token layer is off until a fresh '
         '$_minTokenBytes-byte token is saved (fail-closed, not a crash '
@@ -1859,7 +1866,7 @@ class IntakeProtection {
       // خارج كل تحديث حتى يدوّر المفتاح. تُطفأ الطبقة (فشل مغلق) بتحذير
       // واحد عال الصوت يسمي الطول والسقف ومسار التدوير، ولا رمي أبداً
       effectiveToken = '';
-      telemetry?.warn(
+      _tel?.warn(
         'saved bridge token is $savedTokenBytes bytes (UTF-8) - over the '
         '$maxBridgeTokenHeaderBytes-byte header cap the intake enforces '
         'on the wire (token_too_long), so no request could ever match '
@@ -1877,7 +1884,7 @@ class IntakeProtection {
     if (savedTokenBytes >= _minTokenBytes &&
         savedTokenBytes <= maxBridgeTokenHeaderBytes &&
         savedDistinct < _minTokenDistinctChars) {
-      telemetry?.warn(
+      _tel?.warn(
         'saved bridge token has only $savedDistinct distinct characters '
         '(the floor is $_minTokenDistinctChars) and stays active - rotate '
         'it with generateBridgeToken; update() now refuses such tokens at '
@@ -2749,7 +2756,7 @@ class IntakeProtection {
     }
     final line = d.reportOnlyLine;
     if (line != null) {
-      telemetry?.warn(line, category: BridgeCategory.security);
+      _tel?.warn(line, category: BridgeCategory.security);
     }
   }
 
@@ -2901,7 +2908,7 @@ class IntakeProtection {
     _suppressedGuessBudgetWarns = 0;
     _nextGuessBudgetWarnMs = now + _guessBudgetWarnPacingMs;
     final suffix = suppressed > 0 ? ' (+$suppressed more suppressed)' : '';
-    telemetry?.warn(
+    _tel?.warn(
       'token guess budget spent: ${window.length} wrong token attempts '
       'within the last 60 seconds from origin=${originForLog(origin) ?? 'none'} '
       '— the correct token is still accepted; further wrong tokens answer '
@@ -3062,7 +3069,7 @@ class IntakeProtection {
       if (parent.isNotEmpty) {
         (_parentAskFires[parent] ??= Queue<int>()).addLast(_now);
       }
-      telemetry?.error(
+      _tel?.error(
         'consent callback threw synchronously',
         error: e,
         category: BridgeCategory.security,
@@ -3163,7 +3170,7 @@ class IntakeProtection {
     try {
       hook(key);
     } catch (e) {
-      telemetry?.warn(
+      _tel?.warn(
         'consent-question closed callback threw synchronously '
         '(origin=${originForLog(key) ?? 'none'}) — the window is closed '
         'and the closing path continues',
@@ -3469,7 +3476,7 @@ class IntakeProtection {
         : '';
     _suppressedRejections = 0;
     _nextRejectionLogMs = now + _rejectionLogPacingMs;
-    telemetry?.warn(
+    _tel?.warn(
       'intake rejected a request (protection active): ${reason ?? ''} '
       '— origin=${originForLog(origin) ?? 'none'}$suffix',
       category: BridgeCategory.security,

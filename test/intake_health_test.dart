@@ -316,7 +316,8 @@ void main() {
   );
 
   test(
-    'safety net: escaped exception returns 500 internal, server stays alive',
+    'a sink whose measure throws no longer reaches the safety net: the request '
+    'is answered by its handler and the throw is counted',
     () async {
       final telemetry = _ExplodingMeasure();
       final srv = _server(telemetry: telemetry);
@@ -325,8 +326,14 @@ void main() {
 
       telemetry.explodeOnHandle = true;
       final r = await _send(srv.port, _post('127.0.0.1:${srv.port}', _alive));
-      expect(r['status'], 500);
-      expect(r['body'], contains('internal'));
+      expect(
+        r['status'],
+        200,
+        reason:
+            'a throwing measure still runs the handler once and '
+            'returns its own answer - the throw never escapes to the safety net',
+      );
+      expect(srv.counters.telemetrySinkFailures, greaterThanOrEqualTo(1));
       telemetry.explodeOnHandle = false;
       final ok = await _send(srv.port, _post('127.0.0.1:${srv.port}', _alive));
       expect(
@@ -740,97 +747,68 @@ void main() {
     },
   );
 
-  test('a startup-step failure after bind closes the orphaned listener - '
-      'the fallback completes and the instance stays clean', () async {
-    // احتلال منفذ ثم تحريره: رقم المنفذ الأول معروف حتما لا مخمَّن
-    final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final orphanPort = squat.port;
-    await squat.close();
-    // والبديل الحر كذلك: رقم من المنفذ 0 يُضم ثم يُحرَّر قبل المرور إليه
-    final spareHolder = await ServerSocket.bind(
-      InternetAddress.loopbackIPv4,
-      0,
-    );
-    final sparePort = spareHolder.port;
-    await spareHolder.close();
-
-    final rec = _ThrowsOnceOnInfo();
-    final srv = _server(telemetry: rec);
-    final port = await srv.start(
-      preferredPort: orphanPort,
-      fallbacks: [sparePort],
-    );
-    expect(
-      port,
-      isNot(orphanPort),
-      reason:
-          'the preferred bind succeeded then a startup step failed - '
-          'start completed on the fallback',
-    );
-
-    // المنفذ الأول مغلق فعلا: اتصال به يفشل
-    var orphanRefused = false;
-    try {
-      final leak = await Socket.connect(
+  test(
+    'a sink that throws on the listening line no longer fails the bind: '
+    'start keeps the preferred port and the throw is counted',
+    () async {
+      // احتلال منفذ ثم تحريره: رقم المنفذ الأول معروف حتما لا مخمَّن
+      final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final preferred = squat.port;
+      await squat.close();
+      final spareHolder = await ServerSocket.bind(
         InternetAddress.loopbackIPv4,
-        orphanPort,
-        timeout: const Duration(seconds: 3),
+        0,
       );
-      leak.destroy();
-    } on SocketException {
-      orphanRefused = true;
-    }
-    expect(
-      orphanRefused,
-      isTrue,
-      reason:
-          'the listener bound before the failure is closed - no orphan left '
-          'listening with no reference',
-    );
+      final sparePort = spareHolder.port;
+      await spareHolder.close();
 
-    // والحالة سليمة: stop ثم start ثانية بلا StateError
-    await srv.stop();
-    final p2 = await srv.start(preferredPort: 0);
-    expect(p2, greaterThan(0));
-    await srv.stop();
-  });
+      final rec = _ThrowsOnceOnInfo();
+      final srv = _server(telemetry: rec);
+      final port = await srv.start(
+        preferredPort: preferred,
+        fallbacks: [sparePort],
+      );
+      expect(rec.throwsLeft, 0, reason: 'the sink really threw once');
+      expect(
+        port,
+        preferred,
+        reason:
+            'the listening line is guarded: the throw is dropped, '
+            'so the first bind stands and no fallback is needed',
+      );
+      expect(srv.isListening, isTrue);
+      expect(srv.counters.telemetrySinkFailures, 1);
 
-  test('a telemetry crash after bind on the only candidate: start fails, '
-      'isListening false and port back to 0', () async {
-    final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final candidate = squat.port;
-    await squat.close();
+      await srv.stop();
+      final p2 = await srv.start(preferredPort: 0);
+      expect(p2, greaterThan(0));
+      await srv.stop();
+    },
+  );
 
-    final rec = _ThrowsOnceOnInfo();
-    final srv = _server(telemetry: rec);
-    await expectLater(
-      srv.start(preferredPort: candidate),
-      throwsA(isA<IntakeBindException>()),
-    );
-    expect(
-      rec.throwsLeft,
-      0,
-      reason:
-          'the crash really fired post-bind on the only candidate - had '
-          'the bind itself failed, the throwing step would never have run',
-    );
-    expect(
-      srv.isListening,
-      isFalse,
-      reason: 'no listener survives the post-bind failure',
-    );
-    expect(
-      srv.port,
-      0,
-      reason:
-          'a failed start must not leave the bound number behind - a stale '
-          'port points callers at a listener that no longer exists',
-    );
-    // والحالة سليمة لبدء تالٍ: لا StateError يطارد
-    final next = await srv.start(preferredPort: 0);
-    expect(next, greaterThan(0));
-    await srv.stop();
-  });
+  test(
+    'a telemetry crash after bind on the only candidate no longer fails '
+    'start: the server listens there and the throw is counted',
+    () async {
+      final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final candidate = squat.port;
+      await squat.close();
+
+      final rec = _ThrowsOnceOnInfo();
+      final srv = _server(telemetry: rec);
+      final port = await srv.start(preferredPort: candidate);
+      expect(rec.throwsLeft, 0, reason: 'the sink really threw post-bind');
+      expect(port, candidate);
+      expect(srv.isListening, isTrue);
+      expect(srv.port, candidate);
+      expect(srv.counters.telemetrySinkFailures, 1);
+      await srv.stop();
+      // والحالة سليمة لبدء تالٍ: لا StateError يطارد
+      final next = await srv.start(preferredPort: 0);
+      expect(next, greaterThan(0));
+      await srv.stop();
+    },
+  );
 
   test(
     'handlerTimeout: null selects the default budget and a fast handler '
