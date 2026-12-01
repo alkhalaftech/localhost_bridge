@@ -139,6 +139,15 @@
   failed with no listener when the sink threw on the listening line or
   in `measure`; now `start()` binds and every request is answered. The
   `IntakeProtection` security lines are guarded the same way.
+- Security: dead allowlist and `extraHosts` entries are said by name. An
+  `OriginPolicy.allowed` entry that can never match a browser Origin -
+  blank, with whitespace, a scheme other than http/https, an invalid
+  port, the default port written out (`https://host:443`), or a bare
+  host with a port - draws one `security` warning naming it when the
+  policy is set; a blank, scheme-carrying, malformed or invalid-port
+  `BridgeConfig.extraHosts` entry draws one at `start()`. Nothing is
+  rejected: the lists stay fail-closed and a dead entry still admits
+  nothing, so no saved configuration stops loading.
 - API: `BridgeConfig.maxOpenConnections` - an optional hard
   ceiling on open connections (`dart:io` never bounds them): a request
   arriving while more sockets than the cap are open answers `503`, and

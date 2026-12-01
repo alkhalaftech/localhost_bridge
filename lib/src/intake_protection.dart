@@ -1641,6 +1641,7 @@ class IntakeProtection {
     }
     _apply(policy: effectivePolicy, token: effectiveToken);
     _warnDeadAllowlistEntries();
+    _warnMalformedAllowlistEntries(effectivePolicy.allowed);
     // حارس طول التوكن: المقارنة الزمنية-الثابتة تغطي السر المضبوط
     // كاملاً في _fixedTimeEquals (الحلقة تمتد على الحشوة الدنيا وطول
     // السر المضبوط وحده — زيادة توكن المرسل تُطوى في المُراكِم) — هنا
@@ -1804,6 +1805,68 @@ class IntakeProtection {
         }
       }
     }
+  }
+
+  /// Entries that can never match any browser Origin are said once at save
+  /// time, each by name: a blank entry (dropped), an entry with
+  /// whitespace or control characters, a full origin with a scheme other
+  /// than http/https, with a port that is not 1-65535, or with the scheme's
+  /// default port written out (browsers omit `:443`/`:80` from Origin), and
+  /// a bare host carrying a port. The check never rejects - the allowlist
+  /// stays fail-closed, a dead entry admits nothing - it gives the mistake
+  /// a voice instead of a silent never-match.
+  void _warnMalformedAllowlistEntries(List<String> raw) {
+    for (final entry in raw) {
+      final why = _malformedAllowlistReason(entry);
+      if (why == null) continue;
+      _tel?.warn(
+        'allowlist entry "${originForLog(entry)}" $why',
+        category: BridgeCategory.security,
+      );
+    }
+  }
+
+  // سبب أن المدخل لا يطابق أي أصل أبداً، أو null إن كان شكله سليماً.
+  // الأشكال السليمة: مضيف مجرد، و*.لاحقة، وscheme://مضيف[:منفذ] (المسار
+  // له تحذيره الخاص في _warnDeadAllowlistEntries)
+  static String? _malformedAllowlistReason(String entry) {
+    final e = entry.trim().toLowerCase();
+    if (e.isEmpty) return 'is blank - it is dropped and matches nothing';
+    if (e.runes.any((r) => r <= 0x20 || r == 0x7f)) {
+      return 'contains whitespace or a control character - no Origin '
+          'ever carries one, so it never matches';
+    }
+    final sep = e.indexOf('://');
+    if (sep < 0) {
+      if (e.contains(':') && !e.startsWith('[')) {
+        return 'is a bare host with a port - a bare host matches the host '
+            'alone; write the full origin (https://host:port) to pin a port';
+      }
+      return null;
+    }
+    final scheme = e.substring(0, sep);
+    if (scheme != 'https' && scheme != 'http') {
+      return 'uses the scheme "$scheme" - only https (and http for '
+          'localhost) origins are ever admitted, so it never matches';
+    }
+    var authority = e.substring(sep + 3);
+    final slash = authority.indexOf('/');
+    if (slash >= 0) authority = authority.substring(0, slash);
+    final close = authority.lastIndexOf(']');
+    final colon = authority.lastIndexOf(':');
+    if (colon <= close) return null;
+    final port = authority.substring(colon + 1);
+    final n = int.tryParse(port);
+    if (n == null || n < 1 || n > 65535 || port.startsWith('0')) {
+      return 'has the port "$port" - not a valid port 1-65535, so it '
+          'never matches';
+    }
+    if ((scheme == 'https' && n == 443) || (scheme == 'http' && n == 80)) {
+      return 'writes the default port :$n - browsers omit it from Origin, '
+          'so this entry never matches; write $scheme://'
+          '${authority.substring(0, colon)}';
+    }
+    return null;
   }
 
   /// Update from a saved value (prefs): 'allowlist' and 'token' are known;

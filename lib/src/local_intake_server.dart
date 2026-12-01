@@ -5547,6 +5547,17 @@ class LocalIntakeServer {
   void _warnExtraHosts(List<String> extraHosts) {
     for (final raw in extraHosts) {
       final host = raw.trim().toLowerCase();
+      // مدخل لا يطابق ترويسة Host أبداً: يُقال باسمه مرة واحدة عند
+      // الإقلاع بدل الصمت - التحقق لا يرفض، فالمدخل الميت لا يفتح
+      // شيئاً
+      final dead = _deadExtraHostReason(host);
+      if (dead != null) {
+        _tel.warn(
+          'extraHosts entry "${IntakeProtection.originForLog(raw)}" $dead',
+          category: BridgeCategory.security,
+        );
+        continue;
+      }
       final asAddress = InternetAddress.tryParse(host);
       final isLocal =
           host == 'localhost' ||
@@ -5561,6 +5572,36 @@ class LocalIntakeServer {
         );
       }
     }
+  }
+
+  // سبب أن مدخل extraHosts لا يطابق أي ترويسة Host، أو null: Host سلطة
+  // مجردة (مضيف[:منفذ]) بلا مخطط ولا مسار ولا معرّف مستخدم ولا مسافات،
+  // والفحص على الطلب يرفض '@' و'/' و'\' أصلاً
+  static String? _deadExtraHostReason(String host) {
+    if (host.isEmpty) return 'is blank - it is ignored';
+    if (host.contains('://')) {
+      return 'carries a scheme - a Host header never does, so it never '
+          'matches; list the bare host (and port) alone';
+    }
+    if (host.runes.any((r) => r <= 0x20 || r == 0x7f) ||
+        host.contains('/') ||
+        host.contains('@') ||
+        host.contains(r'\')) {
+      return 'contains whitespace, a control character, "/", "@" or '
+          '"\\" - the authority check refuses every such Host, so it '
+          'never matches';
+    }
+    final close = host.lastIndexOf(']');
+    final colon = host.lastIndexOf(':');
+    if (colon > close && (close >= 0 || host.indexOf(':') == colon)) {
+      final port = host.substring(colon + 1);
+      final n = int.tryParse(port);
+      if (n == null || n < 1 || n > 65535 || port.startsWith('0')) {
+        return 'has the port "$port" - not a valid port 1-65535, so it '
+            'never matches';
+      }
+    }
+    return null;
   }
 
   /// Unpacks the shapes portals commonly send: a list of strings (gzip+base64
