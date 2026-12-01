@@ -5,3 +5,9 @@ doc/
 # Hidden folders (CI configuration for repository checkouts, local tool
 # state) are not part of the package either.
 .*/
+# The performance harness (measurement host, latency client, ABBA
+# driver, analysis, AOT build script) and its build outputs are CI-only
+# tooling: package users never need them in the archive.
+tool/perf/
+perf-build/
+perf-raw/
