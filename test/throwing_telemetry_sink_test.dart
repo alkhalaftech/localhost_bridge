@@ -125,49 +125,71 @@ void main() {
     'reply, nothing escapes to the zone, and the throws are counted',
     () async {
       final zoneErrors = <Object>[];
-      await runZonedGuarded(() async {
-        final sink = _BrokenSink();
-        var crashNext = false;
-        final srv = _server(
-          sink,
-          onCommand: (cmd) async {
-            if (crashNext) {
-              crashNext = false;
-              throw StateError('handler boom');
-            }
-            return const CommandOutcome(ok: true);
-          },
-        );
-        final port = await srv.start(preferredPort: 0);
-        sink.armed = true;
-        final root = await _post(port, '/');
-        // مسار غير جذري يطلق warn (مراقب المسار)، ومعرّف ارتباط معطوب
-        // يطلق warn، ومعالج يرمي يطلق error في شبكة الأمان
-        final nonRoot = await _post(port, '/elsewhere');
-        final badCid = await _post(
-          port,
-          '/',
-          headers: {'X-Correlation-Id': 'bad id with spaces'},
-        );
-        crashNext = true;
-        final crash = await _post(port, '/');
-        final rootAgain = await _post(port, '/');
-        // ignore: avoid_print
-        print(
-          'THROWING-SINK root=${root.$1} nonRoot=${nonRoot.$1} '
-          'badCid=${badCid.$1} crash=${crash.$1} rootAgain=${rootAgain.$1} '
-          'sinkFailures=${srv.counters.telemetrySinkFailures} '
-          'activeSeats=${srv.counters.activeSeats}',
-        );
-        expect(root.$1, 200);
-        expect(nonRoot.$1, isNot(0));
-        expect(badCid.$1, 200);
-        expect(crash.$1, 500, reason: 'the safety net still answers');
-        expect(rootAgain.$1, 200);
-        expect(srv.counters.telemetrySinkFailures, greaterThanOrEqualTo(3));
-        expect(srv.counters.activeSeats, 0);
-        await srv.stop();
+      // المنطقة المحرَّسة تلتقط أخطاء الخادم الهاربة حصراً، والتأكيدات
+      // خارجها: خطأ يُرمى في جسم المنطقة يحسم مستقبلها داخل منطقة الخطأ
+      // نفسها فلا يعبر إلى await الخارجي أبداً، والانتظار عليها علق
+      // الاختبار إلى مهلته بدل أن يحمرّ. وقراءة العدّادات بعد الفراغ لا
+      // بعد عودة ردّ العميل: إغلاق الردّ على الخادم قد يسبقه وصول الردّ
+      // إلى العميل، وتحرير المقعد وعدّ رمية المصرف يتبعان حسم القياس —
+      // والفراغ ينتظر الحسم فتُقرأ العدّادات محسومة لا سباقاً معهما
+      final done = Completer<void>();
+      LocalIntakeServer? srv;
+      var rootStatus = 0;
+      var nonRootStatus = 0;
+      var badCidStatus = 0;
+      var crashStatus = 0;
+      var rootAgainStatus = 0;
+      runZonedGuarded(() async {
+        try {
+          final sink = _BrokenSink();
+          var crashNext = false;
+          final server = _server(
+            sink,
+            onCommand: (cmd) async {
+              if (crashNext) {
+                crashNext = false;
+                throw StateError('handler boom');
+              }
+              return const CommandOutcome(ok: true);
+            },
+          );
+          srv = server;
+          final port = await server.start(preferredPort: 0);
+          sink.armed = true;
+          rootStatus = (await _post(port, '/')).$1;
+          // مسار غير جذري يطلق warn (مراقب المسار)، ومعرّف ارتباط معطوب
+          // يطلق warn، ومعالج يرمي يطلق error في شبكة الأمان
+          nonRootStatus = (await _post(port, '/elsewhere')).$1;
+          badCidStatus = (await _post(
+            port,
+            '/',
+            headers: {'X-Correlation-Id': 'bad id with spaces'},
+          )).$1;
+          crashNext = true;
+          crashStatus = (await _post(port, '/')).$1;
+          rootAgainStatus = (await _post(port, '/')).$1;
+          // ignore: avoid_print
+          print(
+            'THROWING-SINK root=$rootStatus nonRoot=$nonRootStatus '
+            'badCid=$badCidStatus crash=$crashStatus '
+            'rootAgain=$rootAgainStatus '
+            'sinkFailures=${server.counters.telemetrySinkFailures} '
+            'activeSeats=${server.counters.activeSeats}',
+          );
+        } finally {
+          await srv?.stop();
+          done.complete();
+        }
       }, (e, _) => zoneErrors.add(e));
+      await done.future;
+      final server = srv!;
+      expect(rootStatus, 200);
+      expect(nonRootStatus, isNot(0));
+      expect(badCidStatus, 200);
+      expect(crashStatus, 500, reason: 'the safety net still answers');
+      expect(rootAgainStatus, 200);
+      expect(server.counters.telemetrySinkFailures, greaterThanOrEqualTo(3));
+      expect(server.counters.activeSeats, 0);
       expect(zoneErrors, isEmpty, reason: 'no uncaught zone error');
     },
   );
@@ -206,6 +228,10 @@ void main() {
       addTearDown(srv.stop);
       sink.armed = true;
       final r = await _post(port, '/');
+      // عدّ رمية المصرف بعد جسم القياس يحسم بحسم إغلاق الردّ على الخادم،
+      // وقد يسبق وصول الردّ إلى العميل هذا الإغلاق فتُقرأ العدّادات صفراً
+      // سباقاً معها — والفراغ ينتظر حسم القياس فتُقرأ العدّادات بعده
+      await srv.stop();
       expect(r.$1, 200);
       expect(handled, 1);
       expect(srv.counters.telemetrySinkFailures, greaterThanOrEqualTo(1));
