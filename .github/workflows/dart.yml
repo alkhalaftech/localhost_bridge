@@ -398,6 +398,7 @@ jobs:
       # untrust the certificate, delete the keychain, and prove the file
       # is gone - a surviving keychain is a red job, not a warning.
       - name: remove the temporary keychain (always)
+        timeout-minutes: 3
         shell: bash
         if: always()
         run: |
@@ -411,7 +412,6 @@ jobs:
             security list-keychains -d user -s $before || status=$?
           fi
           if [ -n "$cert" ] && [ -f "$cert" ]; then
-            security remove-trusted-cert "$cert" || status=$?
             sudo security remove-trusted-cert -d "$cert" || status=$?
             rm -f "$cert" "${BRIDGE_SAFARI_TLS_KEY:-}" || true
           fi
