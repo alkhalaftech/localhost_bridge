@@ -323,7 +323,7 @@ ws.onmessage = function (e) {
     const f = JSON.parse(e.data);
     if (f.ok === true) {
       mark('LAB-SAFARI-WS-REPLY:ok');
-      ws.close();
+      ws.close(1000);
     } else if (f.ok === false) {
       mark('LAB-SAFARI-WS-REPLY:refused:' + f.error);
     }
