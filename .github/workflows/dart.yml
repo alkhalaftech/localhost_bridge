@@ -320,7 +320,7 @@ jobs:
           fi
           firefox_report="$( "$firefox_bin" --version 2>&1 || true )"
           echo "firefox: $firefox_report"
-          firefox_major="$(printf '%s' "$firefox_report" | grep -oE '[0-9]+' | head -n 1 || true)"
+          firefox_major="$(printf '%s\n' "$firefox_report" | sed -nE 's/^Mozilla Firefox ([0-9]+)[.].*/\1/p' | head -n 1 || true)"
           if [ -z "$firefox_major" ]; then
             echo "::error::could not read a version number from the pinned firefox binary (--version said: $firefox_report) - a version this job cannot read is a version it cannot trust."
             exit 1
