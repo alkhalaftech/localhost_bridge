@@ -3,8 +3,11 @@
 # from each checkout by tool/perf/build_aot.sh, driven in ABBA rounds by
 # tool/perf/measure.dart and reduced by tool/perf/analyze.dart.
 #
-# This workflow is manual dispatch only: it never runs on push or pull
-# requests, so it cannot become a required check anywhere. Its verdict on
+# This workflow runs on manual dispatch and on pushes to perf-run/**
+# branches, and on no other push and no pull request - the branch
+# filter keeps the harness off ordinary pushes and pull requests, so
+# nothing here joins the ordinary branch-protection picture. Its
+# verdict on
 # the numbers is nil - every ratio prints as a notice annotation and the
 # raw tables upload as an artifact, and the run fails only on instrument
 # trouble (a missing tag, a host that never binds, a client that exits
@@ -14,6 +17,9 @@ name: perf
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - 'perf-run/**'
 
 # One run per ref: a new dispatch cancels the older run.
 concurrency:
