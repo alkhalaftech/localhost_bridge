@@ -300,9 +300,9 @@ jobs:
     # generates its own short-lived test certificate (the SAN names
     # 127.0.0.1, ::1 and localhost, and the SAN is verified before
     # anything trusts it), documents it in a temporary keychain added to
-    # the user's keychain search list, and removes that keychain and the
-    # trust it granted in an always() cleanup step: the certificate lives
-    # for the job alone, and a failed lab still tears the keychain down.
+    # the user's keychain search list, and removes that keychain in an
+    # always() cleanup step: the certificate lives for the job alone, and
+    # a failed lab still tears the keychain down.
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -393,16 +393,19 @@ jobs:
             echo "::notice title=safari lab::${line:0:200}"
           done
 
-      # The temporary keychain and the trust it granted die with the job
-      # whatever the lab's verdict was: restore the original search list,
-      # untrust the certificate, delete the keychain, and prove the file
-      # is gone - a surviving keychain is a red job, not a warning.
+      # The temporary keychain dies with the job whatever the lab's verdict
+      # was: restore the original search list, delete the keychain, and
+      # prove the file is gone - a surviving keychain is a red job, not a
+      # warning. The system-domain trust is left to the hosted runner,
+      # which is discarded after the job: removing it waits on an
+      # authorization prompt that no one can answer. Every command is
+      # echoed, so a step that runs out of time names its command.
       - name: remove the temporary keychain (always)
         timeout-minutes: 3
         shell: bash
         if: always()
         run: |
-          set -uo pipefail
+          set -uxo pipefail
           status=0
           keychain="${BRIDGE_SAFARI_KEYCHAIN:-}"
           cert="${BRIDGE_SAFARI_TLS_CERT:-}"
@@ -412,7 +415,6 @@ jobs:
             security list-keychains -d user -s $before || status=$?
           fi
           if [ -n "$cert" ] && [ -f "$cert" ]; then
-            sudo security remove-trusted-cert -d "$cert" || status=$?
             rm -f "$cert" "${BRIDGE_SAFARI_TLS_KEY:-}" || true
           fi
           if [ -n "$keychain" ]; then
