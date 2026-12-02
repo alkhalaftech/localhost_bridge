@@ -139,6 +139,31 @@ jobs:
           tail -n 25 "$RUNNER_TEMP/test_out.txt" || true
           exit "$status"
 
+      # How many firefox scenes actually ran on this runner, and on what
+      # engine: the suite prints one LAB-FIREFOX-SESSION line per scene
+      # whose geckodriver spawned a session, so the notice counts those
+      # lines and reads the engine version out of the first. This is a
+      # report, not a gate - each skip keeps exactly the named reason
+      # the test itself printed, because the engine-floor scenes have
+      # their own fail-closed gate in the browser-lab job, while this
+      # job's firefox evidence still reads from the public annotations.
+      - name: firefox scenes notice
+        if: always()
+        shell: bash
+        run: |
+          lines="$( (grep -E '^LAB-FIREFOX-SESSION:' "$RUNNER_TEMP/test_out.txt" 2>/dev/null) || true )"
+          count="$( (printf '%s\n' "$lines" | grep -c .) || true )"
+          count="${count:-0}"
+          version="$( (printf '%s\n' "$lines" | sed -nE '1s/^LAB-FIREFOX-SESSION: firefox ([0-9][^ ]*).*/\1/p') || true )"
+          if [ "$count" -eq 0 ]; then
+            runner_version="$( (firefox --version 2>/dev/null) || true )"
+            version="${runner_version:-none readable on this runner}"
+            echo "no firefox scene ran here; the runner's firefox reads as: $version"
+          else
+            version="${version:-unreadable}"
+          fi
+          echo "::notice title=firefox scenes::firefox $version - $count firefox scene(s) ran on this runner (each skipped scene keeps its named reason)"
+
       # Every browser run of the lab prints one LAB-RUN line naming its
       # evidence file and its wall time. Each line is repeated here as a
       # notice annotation, so the per-scene durations read from the public
@@ -203,8 +228,20 @@ jobs:
     # expected to ship a browser (the ubuntu-latest runner image lists
     # Google Chrome and Chromium), so a missing engine fails the job
     # instead of earning a green with nothing proved.
+    #
+    # The Firefox scenes do not ride the image's firefox: the paired
+    # story dies inside the engine itself below version 161 (the
+    # compositor collapses mid-story on the headless runner), so the
+    # pair this job proves the bridge with is pinned - firefox 161.0.1
+    # and geckodriver 0.37.1, downloaded and checksummed in the first
+    # step. The version literals and their digests are written into
+    # this file, so no runner decides what gets tested; the tarball is
+    # also matched against the release's own SHA512SUMS file fetched
+    # from the same release directory, and the 161 floor is re-read
+    # from the installed binary and from the session capabilities,
+    # fail-closed both times.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -212,16 +249,117 @@ jobs:
         with:
           sdk: stable
 
+      # The pinned Firefox pair, downloaded and checksummed. The
+      # tarball must match BOTH the digest pinned here and the line for
+      # this exact file in the release's own SHA512SUMS, fetched from
+      # the same release directory - a sums file that cannot name the
+      # tarball, a missing line, or a digest that disagrees is a red
+      # job, never a pass. The geckodriver tarball is matched against
+      # its pinned digest the same way (its release ships no sums file,
+      # so the literal here is the fingerprint of record). The 161
+      # floor is re-read from the installed binary before anything
+      # runs: on a wrong or ancient engine the paired story measures an
+      # engine death, not a bridge verdict, and this step refuses it.
+      - name: pinned Firefox 161.0.1 and geckodriver 0.37.1
+        timeout-minutes: 10
+        shell: bash
+        env:
+          FIREFOX_VERSION: '161.0.1'
+          FIREFOX_TARBALL_SHA512: '9ef6ccc1b0e4376980ab88a49408924e75d3cafca248becfb8893424c6f025a58d715bf05f1f5397a4a997059de4c054a3e6490a140bdf4dc8795ec78b26e02a'
+          GECKODRIVER_VERSION: '0.37.1'
+          GECKODRIVER_TARBALL_SHA256: 'e815130ea95983e162ae91843b48d3a3ce991735635fce83a647afde21e09f7e'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pinned-browser-pair"
+          mkdir -p "$work"
+          # The tarball and the sums file come from the same release
+          # directory; both curls are -f, so an HTTP error leaves no
+          # file to mis-verify.
+          curl -fsSL --retry 3 -o "$work/firefox-$FIREFOX_VERSION.tar.xz" \
+            "https://archive.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz"
+          curl -fsSL --retry 3 -o "$work/SHA512SUMS" \
+            "https://archive.mozilla.org/pub/firefox/releases/$FIREFOX_VERSION/SHA512SUMS"
+          sums_line="$(grep -E "[[:space:]]linux-x86_64/en-US/firefox-$FIREFOX_VERSION[.]tar[.]xz\$" "$work/SHA512SUMS" || true)"
+          line_count="$(printf '%s\n' "$sums_line" | grep -c . || true)"
+          if [ "${line_count:-0}" -ne 1 ]; then
+            echo "::error::the SHA512SUMS file of firefox $FIREFOX_VERSION does not carry exactly one line for linux-x86_64/en-US/firefox-$FIREFOX_VERSION.tar.xz (got ${line_count:-0}) - refusing to verify against a sums file that cannot name the tarball."
+            exit 1
+          fi
+          sums_sha512="$(printf '%s\n' "$sums_line" | awk '{print $1}')"
+          actual_sha512="$(sha512sum "$work/firefox-$FIREFOX_VERSION.tar.xz" | awk '{print $1}')"
+          echo "firefox tarball sha512, downloaded:        $actual_sha512"
+          echo "firefox tarball sha512, release SHA512SUMS: $sums_sha512"
+          echo "firefox tarball sha512, pinned in this file: $FIREFOX_TARBALL_SHA512"
+          if [ "$actual_sha512" != "$sums_sha512" ] || [ "$actual_sha512" != "$FIREFOX_TARBALL_SHA512" ]; then
+            echo "::error::the firefox tarball digest does not match the release SHA512SUMS line or the pinned literal - this download is not the pinned engine."
+            exit 1
+          fi
+          mkdir -p "$work/firefox-$FIREFOX_VERSION"
+          tar -xJf "$work/firefox-$FIREFOX_VERSION.tar.xz" -C "$work/firefox-$FIREFOX_VERSION"
+          firefox_bin="$work/firefox-$FIREFOX_VERSION/firefox/firefox"
+          if [ ! -x "$firefox_bin" ]; then
+            echo "::error::the extracted firefox binary is missing or not executable at $firefox_bin."
+            exit 1
+          fi
+          curl -fsSL --retry 3 -o "$work/geckodriver-v$GECKODRIVER_VERSION-linux64.tar.gz" \
+            "https://github.com/mozilla/geckodriver/releases/download/v$GECKODRIVER_VERSION/geckodriver-v$GECKODRIVER_VERSION-linux64.tar.gz"
+          actual_sha256="$(sha256sum "$work/geckodriver-v$GECKODRIVER_VERSION-linux64.tar.gz" | awk '{print $1}')"
+          echo "geckodriver tarball sha256, downloaded:      $actual_sha256"
+          echo "geckodriver tarball sha256, pinned in this file: $GECKODRIVER_TARBALL_SHA256"
+          if [ "$actual_sha256" != "$GECKODRIVER_TARBALL_SHA256" ]; then
+            echo "::error::the geckodriver tarball digest does not match the pinned literal - this download is not the pinned driver."
+            exit 1
+          fi
+          mkdir -p "$work/geckodriver-v$GECKODRIVER_VERSION"
+          tar -xzf "$work/geckodriver-v$GECKODRIVER_VERSION-linux64.tar.gz" -C "$work/geckodriver-v$GECKODRIVER_VERSION"
+          gecko_bin="$work/geckodriver-v$GECKODRIVER_VERSION/geckodriver"
+          chmod +x "$gecko_bin"
+          if [ ! -x "$gecko_bin" ]; then
+            echo "::error::the extracted geckodriver binary is missing or not executable at $gecko_bin."
+            exit 1
+          fi
+          firefox_report="$( "$firefox_bin" --version 2>&1 || true )"
+          echo "firefox: $firefox_report"
+          firefox_major="$(printf '%s' "$firefox_report" | grep -oE '[0-9]+' | head -n 1 || true)"
+          if [ -z "$firefox_major" ]; then
+            echo "::error::could not read a version number from the pinned firefox binary (--version said: $firefox_report) - a version this job cannot read is a version it cannot trust."
+            exit 1
+          fi
+          if [ "$firefox_major" -lt 161 ]; then
+            echo "::error::the pinned firefox engine reads as $firefox_major, below the 161 floor - below it the paired story measures an engine death, not a bridge verdict."
+            exit 1
+          fi
+          gecko_report="$( ( "$gecko_bin" --version 2>&1 | head -n 1 ) || true )"
+          echo "geckodriver: $gecko_report"
+          case "$gecko_report" in
+            *"geckodriver $GECKODRIVER_VERSION"*) ;;
+            *)
+              echo "::error::the geckodriver binary does not report the pinned version $GECKODRIVER_VERSION (it said: $gecko_report)."
+              exit 1
+              ;;
+          esac
+          # The lab discovers the pair through BRIDGE_FIREFOX and
+          # BRIDGE_GECKODRIVER, and geckodriver itself finds the engine
+          # through PATH - the extracted firefox directory goes first,
+          # so the session runs the pinned engine, not the image's snap.
+          {
+            echo "BRIDGE_FIREFOX=$firefox_bin"
+            echo "BRIDGE_GECKODRIVER=$gecko_bin"
+            echo "PATH=$work/firefox-$FIREFOX_VERSION/firefox:$PATH"
+          } >> "$GITHUB_ENV"
+          echo "the pinned pair is installed: firefox $FIREFOX_VERSION (engine $firefox_major), geckodriver $GECKODRIVER_VERSION"
+
       # Name the browsers the lab ran on: the discovery order of the test
       # itself, echoed here so a green run records which engines proved
       # it. No green without a browser: this job exists to prove the lab
       # on real ones, so a missing engine fails the job instead of
       # warning - the honest skip stays a local-run behavior of the test
-      # itself (BRIDGE_BROWSER / BRIDGE_GECKODRIVER), while a CI image
-      # that lost its browsers is an environment drift this job must
-      # surface as red. The Firefox scenes ride geckodriver over the same
-      # WebDriver client, so the pair must be present the same way.
-      - name: browsers on the runner image
+      # itself (BRIDGE_BROWSER), while a CI image that lost its browsers
+      # is an environment drift this job must surface as red. The
+      # Firefox half of this gate reads the pinned pair exported above,
+      # not the image: a silent install step cannot earn a green, and
+      # the 161 floor holds again here from the binary that will run.
+      - name: browsers on the runner image and the pinned pair
         shell: bash
         run: |
           found=""
@@ -235,18 +373,18 @@ jobs:
             echo "::error::no system Chrome/Chromium on the runner image - the browser lab cannot prove anything without a real browser (the image is expected to ship one; treating that as green would fake the proof)."
             exit 1
           fi
-          firefox_found=""
-          if command -v firefox >/dev/null 2>&1; then
-            echo "firefox: $(firefox --version 2>/dev/null || echo 'present')"
-            firefox_found="firefox"
+          firefox_bin="${BRIDGE_FIREFOX:-}"
+          gecko_bin="${BRIDGE_GECKODRIVER:-}"
+          if [ -z "$firefox_bin" ] || [ ! -x "$firefox_bin" ] || [ -z "$gecko_bin" ] || [ ! -x "$gecko_bin" ]; then
+            echo "::error::the pinned firefox+geckodriver pair did not survive into this step (BRIDGE_FIREFOX='$firefox_bin', BRIDGE_GECKODRIVER='$gecko_bin') - the firefox scenes cannot prove anything without the real pinned pair."
+            exit 1
           fi
-          gecko_found=""
-          if command -v geckodriver >/dev/null 2>&1; then
-            echo "geckodriver: $(geckodriver --version 2>/dev/null | head -n 1)"
-            gecko_found="geckodriver"
-          fi
-          if [ -z "$firefox_found" ] || [ -z "$gecko_found" ]; then
-            echo "::error::no Firefox+geckodriver pair on the runner image - the firefox scenes cannot prove anything without the real pair (the image is expected to ship both; treating that as green would fake the proof)."
+          echo "firefox (pinned): $( ("$firefox_bin" --version 2>/dev/null) || echo 'present' )"
+          echo "geckodriver (pinned): $( ( "$gecko_bin" --version 2>/dev/null | head -n 1 ) || echo 'present' )"
+          firefox_major="$( ("$firefox_bin" --version 2>/dev/null | grep -oE '[0-9]+' | head -n 1) || true )"
+          echo "pinned firefox engine floor, read from the binary again: ${firefox_major:-unreadable}"
+          if [ -z "$firefox_major" ] || [ "$firefox_major" -lt 161 ]; then
+            echo "::error::the pinned firefox engine reads as ${firefox_major:-unreadable} here, below the 161 floor or unreadable - the paired story would measure an engine death, not a bridge verdict."
             exit 1
           fi
 
@@ -254,9 +392,14 @@ jobs:
         run: dart pub get
 
       # The expanded reporter plus the annotation grep, as in the matrix
-      # test step: a red lab names its failing scenario.
+      # test step: a red lab names its failing scenario. The evidence
+      # directory turns each scene's page log into a file, so the step
+      # below can print a red scene's whole log instead of a window of
+      # it.
       - name: browser lab
         shell: bash
+        env:
+          BRIDGE_LAB_EVIDENCE_DIR: ${{ runner.temp }}/lab-evidence
         run: |
           status=0
           dart test -j 1 test/browser_lab_test.dart --reporter=expanded > "$RUNNER_TEMP/lab_out.txt" 2>&1 || status=$?
@@ -265,6 +408,100 @@ jobs:
           fi
           tail -n 25 "$RUNNER_TEMP/lab_out.txt" || true
           exit "$status"
+
+      # The paired story red on 161 names its cause by the last page
+      # mark it reached - so its whole page log prints here, not the
+      # first lines of a window: the log rides one annotation per line
+      # from the evidence file when the story drove to its end, and
+      # from the untruncated [E] block (whose timeout message carries
+      # the page log exactly as it stood) when the story died before
+      # the log was collected. A separate step gives the log its own
+      # annotation budget, so the generic failure window above cannot
+      # displace it.
+      - name: the paired story's full page log
+        if: failure()
+        shell: bash
+        run: |
+          if [ ! -f "$RUNNER_TEMP/lab_out.txt" ]; then
+            echo "no lab output exists - the lab step did not get to run; the failing step above names the cause."
+            exit 0
+          fi
+          ev="$RUNNER_TEMP/lab-evidence/ff-paired-log.txt"
+          if [ -f "$ev" ]; then
+            echo "--- the paired story's full page log (ff-paired-log.txt) ---"
+            cat "$ev"
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                echo "::error::paired story page log | $line"
+              fi
+            done < "$ev"
+            last="$( (grep -E '^LAB-' "$ev" | tail -n 1) || true )"
+            echo "::error::the last page mark the paired story reached: ${last:-none}"
+          else
+            echo "--- no evidence file: the story died before its page log was collected; the untruncated [E] block carries the log as it stood ---"
+            awk '
+              /^[0-9][0-9]:[0-9][0-9] / { inblock = ($0 ~ /\[E\]/ && $0 ~ /paired page pairs with the displayed code/) }
+              inblock { print }
+            ' "$RUNNER_TEMP/lab_out.txt" || true
+            last="$( (awk '
+              /^[0-9][0-9]:[0-9][0-9] / { inblock = ($0 ~ /\[E\]/ && $0 ~ /paired page pairs with the displayed code/) }
+              inblock { print }
+            ' "$RUNNER_TEMP/lab_out.txt" | grep -E 'LAB-(PAGE|TOKENED|OPTIONS|NOPREFLIGHT|UNPAIRED|PAIRED|STRICT|REPORT)' | tail -n 1 | sed -e 's/^[[:space:]]*//') || true )"
+            echo "::error::the last page mark the paired story reached: ${last:-none}"
+          fi
+
+      # The green gate of this job, fail-closed: the engine that ran is
+      # 161 or newer AND each of the three firefox scenes - the paired
+      # story, its collector report, the streamed request body - drove
+      # its page to its own end marker. A skipped scene prints its
+      # named Skip reason but prints no LAB-RUN line for its evidence
+      # file, and a green with a skipped scene proves nothing: the gate
+      # names the scene and reads its skip reason out instead of
+      # passing.
+      - name: the three firefox scenes ran on an engine of 161 or newer
+        if: always()
+        shell: bash
+        run: |
+          gate=0
+          if [ ! -f "$RUNNER_TEMP/lab_out.txt" ]; then
+            echo "::error::no lab output file exists - the lab step never produced a log, so no firefox scene is proven to have run."
+            exit 1
+          fi
+          session="$( (grep -E '^LAB-FIREFOX-SESSION: firefox [0-9]' "$RUNNER_TEMP/lab_out.txt" | head -n 1) || true )"
+          major="$( (printf '%s' "$session" | sed -nE 's/^LAB-FIREFOX-SESSION: firefox ([0-9]+)[.].*/\1/p') || true )"
+          if [ -z "$major" ]; then
+            echo "::error::no firefox session line in the lab output - the firefox scenes never ran at all, so nothing firefox-shaped is proven."
+            gate=1
+          elif [ "$major" -lt 161 ]; then
+            echo "::error::the firefox engine that ran is '$session', below the 161 floor - the paired story on it measures an engine death, not a bridge verdict."
+            gate=1
+          fi
+          check_scene() {
+            scene_name="$1"
+            evidence="$2"
+            test_name="$3"
+            count="$( (grep -cE "^LAB-RUN: $evidence " "$RUNNER_TEMP/lab_out.txt" || true) )"
+            count="${count:-0}"
+            if [ "$count" -ge 1 ]; then
+              echo "$scene_name: ran (its page log was collected)"
+            else
+              echo "::error::the $scene_name scene did not run (no LAB-RUN line for $evidence) - a green lab with a skipped scene proves nothing."
+              skip="$( (grep -A1 "$test_name" "$RUNNER_TEMP/lab_out.txt" | sed -n 's/^  Skip: /its Skip reason: /p' | head -n 1) || true )"
+              if [ -n "$skip" ]; then
+                echo "::error::$skip"
+              else
+                echo "::error::no Skip line was printed for it - the scene never reached the reporter; see the lab output above."
+              fi
+              gate=1
+            fi
+          }
+          check_scene "firefox paired story" "ff-paired-log.txt" "on Firefox the paired page pairs with the displayed code"
+          check_scene "firefox paired report" "ff-paired-report-log.txt" "on Firefox the paired page reports its verdicts"
+          check_scene "firefox streamed request body" "ff-stream-body-log.txt" "on Firefox the page cannot stream a request body"
+          if [ "$gate" -ne 0 ]; then
+            exit 1
+          fi
+          echo "the gate holds: firefox engine $major, and all three firefox scenes drove their pages."
 
       # The lab's own run durations and the Firefox session line (the
       # engine version the scenes ran on), as notice annotations - the
