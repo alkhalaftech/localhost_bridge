@@ -11,6 +11,7 @@
 // خطأ فيقرأ ميتاً والمقبس حيّ).
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data' show BytesBuilder;
 
@@ -666,26 +667,11 @@ void main() {
     // صفر مهما تأخر المشغّل
     var port = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
-    // قارئ المقابض الساكن على ويندوز حصراً: عملية واحدة تولد مرة وتدفق
-    // قراءاتها متواصل — بدل توليد متزامن بارد لكل قراءة، فقراءاتٌ
-    // متعددة متزامنة تحجب حلقة الأحداث وتخترق ميزانية الشاهد تحت حمل
-    // المشغّل. العدُّ لمقابض عملية الاختبار نفسها كمساري لينكس وماك،
-    // والفحوص نفسها: قراءة قبل الدورات وسقف الفيض في كل دورة، بلا
-    // مهلة أوسع ولا حد أوسع
-    final reader = Platform.isWindows ? await _ResidentHandles.spawn() : null;
-    addTearDown(() => reader?.kill());
-    Future<int?> openHandlesNow() async {
-      if (reader != null) {
-        try {
-          return await reader.read();
-        } on Object {
-          return null;
-        }
-      }
-      return _openHandles();
-    }
-
-    final before = await openHandlesNow();
+    // العدُّ لمقابض عملية الاختبار نفسها على كل منصة: القراءة محلية
+    // فورية (على ويندوز kernel32 عبر dart:ffi من داخل العملية)، والفحوص
+    // نفسها: قراءة قبل الدورات وسقف الفيض في كل دورة، بلا مهلة أوسع
+    // ولا حد أوسع
+    final before = _openHandles();
     if (before == null) {
       // في CI لا يتخطى الشاهد: كل منصة تُجري عليها الاختبارات يجب أن تُقرأ
       // عدّتها، والفشل المسمّى أصدق من نجاحٍ بلا قياس
@@ -762,7 +748,7 @@ void main() {
         reason:
             'cycle $cycle: every armed socket is reaped, not only the first',
       );
-      final handlesNow = await openHandlesNow();
+      final handlesNow = _openHandles();
       // ignore: avoid_print
       print('HANDLE-READ cycle=$cycle handles=$handlesNow before=$before');
       expect(
@@ -1319,126 +1305,71 @@ Completer<bool> watchPeerClose(Socket client) {
   return closed;
 }
 
-// قارئ المقابض الساكن على ويندوز: عملية PowerShell واحدة تعيش طول
-// الشاهد وتطبع عدُّ مقابض عملية الاختبار نفسها بتدفق متواصل بغسل صريح
-// بعد كل سطر — توليد بارد واحد بدل توليد متزامن بارد لكل قراءة،
-// فقراءاتٌ متعددة متزامنة تحجب حلقة الأحداث وتخترق ميزانية الشاهد
-// تحت حمل المشغّل. ومدخلات القارئ تُغلق عند ولادته: المضيف يفحص
-// مدخلاته الموجهة ما دامت مفتوحة فيتجمد التدفق بعد أول سطر تحت مشغّل
-// الاختبار (مقيس)، وبإغلاقها يسيل بلا توقف. وعدُّ القارئ لعدّ نفسه
-// عمىً تاماً: مقابس المضيف المفتوحة بعد ولادته لا يراها فلا يقرر
-// شيئاً. وفشل التوليد يعيد null فيسلك الشاهد فرع العدّ غير المقروء
-// نفسه
-class _ResidentHandles {
-  _ResidentHandles._(this._process) {
-    // مدخلات القارئ تُغلق فور ولادته: المضيف يفحص مدخلاته الموجهة ما
-    // دامت مفتوحة فيتجمد التدفق بعد أول سطر تحت مشغّل الاختبار (مقيس
-    // هنا)، وبإغلاقها يسيل التدفق بلا توقف — والقارئ لا مدخلات يحتاجها
-    unawaited(_process.stdin.close().catchError((Object _) {}));
-    _process.stdout
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .listen((line) {
-          final value = int.tryParse(line.trim());
-          if (value != null) _readings.add(value);
-        });
-    // وخطأ المضيف يُستهلك صامتاً: أنبوب غير مستهلك يحجبه إن كتب إليه
-    unawaited(
-      _process.stderr
-          .listen((_) {}, onError: (Object _) {}, onDone: () {})
-          .asFuture<void>()
-          .catchError((Object _) {}),
-    );
-  }
+// قارئ مقابض ويندوز من داخل العملية نفسها: kernel32.dll عبر dart:ffi —
+// GetCurrentProcess يجلب مقبض العملية الجارية (زائفٌ لا يحتاج إغلاقاً)،
+// وGetProcessHandleCount يكتب العدّ في مقعد يحجزه LocalAlloc بالوضع
+// LMEM_FIXED ويُحرَّر بLocalFree في كل المصائر، وفشل أي نداء يُرمى برسالة
+// تحمل رمز خطأ النظام من GetLastError — لا قراءة فارغة ولا استثناء بلا
+// رقم. والحقول الثابتة العليا تتأخر تهيئتها لأول لمس، فلا يُفتح
+// kernel32.dll إلا على ويندوز حصراً ولا يثقل لينكس وماك
+final DynamicLibrary _kernel32 = DynamicLibrary.open('kernel32.dll');
 
-  final Process _process;
-  final List<int> _readings = <int>[];
-  int _handedOut = 0;
+final int Function() _kernel32GetCurrentProcess = _kernel32
+    .lookupFunction<IntPtr Function(), int Function()>('GetCurrentProcess');
 
-  // عدد المحاولات المسمّى ونوافذها: خمس محاولات بنافذة ثانيتين وفاصل ربع
-  // ثانية — نافذة قصيرة تعيد القراءة الحية قبل أن تورّط الشاهد فوق
-  // ميزانيته، والمجموع محدود كي يقع الفشل المسمّى بدل الصمت أو القراءة
-  // الناقصة
-  static const int _readAttempts = 5;
-  static const Duration _attemptWindow = Duration(seconds: 2);
-  static const Duration _retryInterval = Duration(milliseconds: 250);
+final int Function(int, Pointer<Uint32>) _kernel32GetProcessHandleCount =
+    _kernel32.lookupFunction<
+      Int32 Function(IntPtr, Pointer<Uint32>),
+      int Function(int, Pointer<Uint32>)
+    >('GetProcessHandleCount');
 
-  /// One long-lived PowerShell printing the test process's handle count
-  /// continuously: spawns once per witness instead of once per read,
-  /// its stdin closed at once so the host never waits on it. Null when
-  /// the platform refuses the spawn, which the witness treats exactly
-  /// like its unreachable-count branch.
-  static Future<_ResidentHandles?> spawn() async {
-    final Process process;
-    try {
-      process = await Process.start('powershell', <String>[
-        '-NoProfile',
-        '-Command',
-        _handleReaderScript(pid),
-      ]);
-    } on Object {
-      return null;
-    }
-    return _ResidentHandles._(process);
-  }
+final Pointer<Uint32> Function(int, int) _kernel32LocalAlloc = _kernel32
+    .lookupFunction<
+      Pointer<Uint32> Function(Uint32, IntPtr),
+      Pointer<Uint32> Function(int, int)
+    >('LocalAlloc');
 
-  /// The latest reading newer than everything already handed out, with a
-  /// bounded named retry: a single window passing without a fresh line
-  /// must not decide the witness by itself, so a stalled window re-probes
-  /// a named number of attempts at short intervals; exhaustion stays a
-  /// named failure - one line naming the attempt count and the last read
-  /// error, and never a partial or stale value.
-  Future<int> read() async {
-    Object? lastError;
-    for (var attempt = 1; attempt <= _readAttempts; attempt++) {
-      final sw = Stopwatch()..start();
-      while (sw.elapsed < _attemptWindow) {
-        if (_handedOut < _readings.length) {
-          final value = _readings.last;
-          _handedOut = _readings.length;
-          return value;
-        }
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-      }
-      lastError =
-          'attempt $attempt produced no fresh reading within '
-          '${_attemptWindow.inMilliseconds} ms';
-      await Future<void>.delayed(_retryInterval);
-    }
-    // ignore: avoid_print
-    print(
-      'HANDLE-READ-EXHAUSTED: attempts=$_readAttempts last-error=$lastError',
-    );
+final Pointer<Uint32> Function(Pointer<Uint32>) _kernel32LocalFree = _kernel32
+    .lookupFunction<
+      Pointer<Uint32> Function(Pointer<Uint32>),
+      Pointer<Uint32> Function(Pointer<Uint32>)
+    >('LocalFree');
+
+final int Function() _kernel32GetLastError = _kernel32
+    .lookupFunction<Uint32 Function(), int Function()>('GetLastError');
+
+int _windowsHandleCount() {
+  final process = _kernel32GetCurrentProcess();
+  final slot = _kernel32LocalAlloc(0, sizeOf<Uint32>());
+  if (slot == nullptr) {
     throw StateError(
-      'the resident handle reader produced no fresh reading across '
-      '$_readAttempts attempts of ${_attemptWindow.inMilliseconds} ms each; '
-      'last read error: $lastError',
+      'the Windows handle count of this process is unreadable: LocalAlloc '
+      'refused the ${sizeOf<Uint32>()}-byte count slot with system error '
+      '${_kernel32GetLastError()}',
     );
   }
-
-  /// Stops the reader process - the witness teardown owns it.
-  void kill() {
-    _process.kill();
+  try {
+    if (_kernel32GetProcessHandleCount(process, slot) == 0) {
+      throw StateError(
+        'the Windows handle count of this process is unreadable: '
+        'GetProcessHandleCount refused with system error '
+        '${_kernel32GetLastError()}',
+      );
+    }
+    return slot.value;
+  } finally {
+    // عائد LocalFree لا يُفحص: رمية داخل finally تُغطي خطأ القراءة
+    // الأصلي، والمقعد ثابت من أربعة بايتات لا يتراكم أثره
+    _kernel32LocalFree(slot);
   }
 }
-
-// نص القارئ: عدُّ مقابض عملية الاختبار (pid يُحشو من دارت قبل التسليم
-// للمضيف — النص الخام يجعل المعرّفة تتظائر عند المضيف نفسه فيقرأ القارئ
-// عدَّ نفسه)، في حلقة متواصلة بغسل صريح بعد كل سطر — التخزين المؤقت
-// للمخرجات الموجهة يمتص الأسطر لو لا الغسل
-String _handleReaderScript(int hostPid) =>
-    '''
-while (\$true) {
-  [Console]::Out.WriteLine((Get-Process -Id $hostPid).HandleCount);
-  [Console]::Out.Flush();
-  Start-Sleep -Milliseconds 200
-}
-''';
 
 // عدد مقابض/واصفات العملية الحالية حيثما يمكن قراءته محلياً لعملية
 // الاختبار نفسها: /proc/self/fd على لينكس، و/dev/fd على ماك واصفاً
-// واصفاً، وHandleCount عبر PowerShell على ويندوز — وحيث لا يُقرأ أي منها
-// يعيد null: خارج CI يتخطى الشاهد صادقاً مسمّياً، وفي CI يفشل بدل التخطي
+// واصفاً، وGetProcessHandleCount على ويندوز من داخل العملية عبر
+// dart:ffi — وحيث لا يُقرأ أي منها يعيد null: خارج CI يتخطى الشاهد
+// صادقاً مسمّياً، وفي CI يفشل بدل التخطي؛ وعلى ويندوز لا null أبداً —
+// الفشل هناك رمية مسمّاة برمز النظام فيحمرّ الشاهد لا أن يتخطى
 int? _openHandles() {
   if (Platform.isLinux) {
     // على لينكس إدراج /proc/self/fd يصنّف كل مدخل بفحصه، والواصف الذي
@@ -1476,13 +1407,8 @@ int? _openHandles() {
       return null;
     }
   }
-  if (!Platform.isWindows) {
-    return null;
+  if (Platform.isWindows) {
+    return _windowsHandleCount();
   }
-  final result = Process.runSync('powershell', <String>[
-    '-NoProfile',
-    '-Command',
-    '(Get-Process -Id $pid).HandleCount',
-  ]);
-  return int.parse(result.stdout.toString().trim());
+  return null;
 }
