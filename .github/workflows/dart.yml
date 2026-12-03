@@ -46,6 +46,12 @@ jobs:
           # full suite with the channel tests active.
           - os: ubuntu-latest
             sdk: 3.13.0
+          # The middle parser generation: on 3.12 alone a transfer-encoding
+          # value counts as chunked when any of its tokens is chunked, and
+          # the header scanner mirrors that dialect - a job on this SDK
+          # runs the framing parity witnesses against the real parser.
+          - os: ubuntu-latest
+            sdk: 3.12.0
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
