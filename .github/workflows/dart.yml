@@ -191,6 +191,18 @@ jobs:
             echo "::notice title=lab timing::${line:0:200}"
           done
 
+      # The cycling witness prints one HANDLE-SETTLED line per cycle: the
+      # handle readings after the stop and how long they took to settle
+      # under the limit. It rides as a notice, so the settle margin reads
+      # from the public annotations on every runner.
+      - name: handle settle margin
+        shell: bash
+        if: always()
+        run: |
+          (grep -E "^HANDLE-SETTLED " "$RUNNER_TEMP/test_out.txt" || true) | while IFS= read -r line; do
+            echo "::notice title=handle settle::${line:0:200}"
+          done
+
       # The body-limit witness prints one BODY-LIMIT line naming how long a
       # full-cap body sent in ordinary chunks took to be served. It rides
       # as a notice, so the margin to the body limit reads from the public
