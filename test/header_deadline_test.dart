@@ -924,8 +924,8 @@ void main() {
   );
 
   group('transfer-encoding trailing comma semantics', () {
-    // حكم القيمة على الفاصلة الختامية: مجزئ dart:io الأحدث يرمي القطع
-    // الفارغة فيقبل "chunked," مقطّعاً، ومجزئ 3.8.0 يقارن القيمة كاملة
+    // حكم القيمة على الفاصلة الختامية: مجزئ dart:io من 3.12 يقسم القيمة
+    // قطعاً فيقبل "chunked," مقطّعاً، ومجزئ 3.8 إلى 3.11 يقارنها كاملة
     // فيقرأ الطلب بلا جسم فيفشل في بايتاته ويغلق - والفاحص يلزم دلالة
     // الإصدار الجاري على مشهد واحد عادي: المُفرِّص صنف واحد على كل
     // النقلات فالمشهد العادي هو الحكم
@@ -952,17 +952,18 @@ void main() {
         ),
       );
       final version = RegExp(r'^(\d+)\.(\d+)').firstMatch(Platform.version);
+      final major = version == null ? 0 : int.parse(version.group(1)!);
       final minor = version == null ? 0 : int.parse(version.group(2)!);
-      if (minor >= 13) {
+      if (major > 3 || (major == 3 && minor >= 12)) {
         await link.answeredFuture.timeout(const Duration(seconds: 10));
         expect(
           link.statusLine,
           contains(' 200 '),
           reason:
-              'the parser tokenizer drops the empty piece after a single '
-              'trailing comma, so "chunked," ends in chunked and the '
-              'full cycle is served - the scanner reads the same last '
-              'non-empty token',
+              'the parser splits the value into tokens and "chunked," '
+              'still carries chunked (3.12: any token, 3.13 and later: '
+              'the last non-empty one), so the full cycle is served - '
+              'the scanner reads the same token',
         );
         link.send(
           utf8.encode('GET / HTTP/1.1\r\nHost: $host\r\nX-Bridge-Trail'),
