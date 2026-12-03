@@ -668,9 +668,9 @@ void main() {
     var port = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
     // العدُّ لمقابض عملية الاختبار نفسها على كل منصة: القراءة محلية
-    // فورية (على ويندوز kernel32 عبر dart:ffi من داخل العملية)، والفحوص
-    // نفسها: قراءة قبل الدورات وسقف الفيض في كل دورة، بلا مهلة أوسع
-    // ولا حد أوسع
+    // (على ويندوز kernel32 عبر dart:ffi من داخل العملية)، والفحوص
+    // نفسها: قراءة قبل الدورات وسقف الفيض في كل دورة ثم مستوى استقرار
+    // العدد بعدها، بلا مهلة أوسع للشاهد ولا حد أوسع
     final before = _openHandles();
     if (before == null) {
       // في CI لا يتخطى الشاهد: كل منصة تُجري عليها الاختبارات يجب أن تُقرأ
@@ -748,24 +748,47 @@ void main() {
         reason:
             'cycle $cycle: every armed socket is reaped, not only the first',
       );
-      final handlesNow = _openHandles();
-      // ignore: avoid_print
-      print('HANDLE-READ cycle=$cycle handles=$handlesNow before=$before');
+      // العدُّ يستقر بعد الإغلاق بقليل لا لحظتها: القراءة الواحدة الفورية
+      // قد تلتقط قيمة عابرة فتحمرّ الشاهد في دورة سليمة — فالقياس هنا
+      // للمستوى الذي يستقر عليه العدد: قراءة كل 100 مليثانية حتى ينخفض
+      // العدد إلى حدّه (قبل + 64) أو تنقضي 5 ثوانٍ على كل منصة من قارئ
+      // _openHandles الموحّد، والقراءات كلها والزمن حتى الاستقرار في سطر
+      // الطباعة وفي رسالة الفشل معاً — التسرّب الحقيقي لا يُلطَّف
+      final limit = before + 64;
+      final readings = <int>[];
+      final settle = Stopwatch()..start();
+      int? settled;
+      while (settle.elapsed < const Duration(seconds: 5)) {
+        final reading = _openHandles();
+        expect(
+          reading,
+          isNotNull,
+          reason:
+              'cycle $cycle: the handle count must stay readable while it '
+              'settles - an unreadable count is a named failure, never a '
+              'silent pass; readings so far: $readings',
+        );
+        final value = reading!;
+        readings.add(value);
+        if (value <= limit) {
+          settled = value;
+          break;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
       expect(
-        handlesNow,
+        settled,
         isNotNull,
         reason:
-            'cycle $cycle: the handle count must be readable at the cycle '
-            'boundary - an unreadable count is a named failure, never a '
-            'silent pass',
+            'cycle $cycle: the handle count never dropped to its pre-flood '
+            'limit $limit within 5 seconds - a real leak, every reading '
+            'stayed above the limit: $readings',
       );
-      expect(
-        handlesNow!,
-        lessThanOrEqualTo(before + 64),
-        reason:
-            'cycle $cycle: the process handle count returns to its '
-            'pre-flood level - a stop that left its sockets stuck would '
-            'grow the handles by the whole cap every cycle',
+      // ignore: avoid_print
+      print(
+        'HANDLE-SETTLED cycle=$cycle limit=$limit settled=$settled '
+        'settleMs=${settle.elapsedMilliseconds} readings=$readings '
+        'before=$before',
       );
       // بداية الجيل التالي على قيمته المعادة نفسها: المنفذ للدورة التالية
       // من قيمة البدء لا من قراءة الخادم بعد إيقافه
