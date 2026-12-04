@@ -3934,15 +3934,18 @@ class LocalIntakeServer {
   }
 
   /// The pairing route handler: reads the bounded body, hands the code to
-  /// the protection's gate, and answers with the bound token - or with the
-  /// gate's rejection. The reply echoes CORS for an origin the pairing
-  /// policy qualifies, and for no one else: an unqualified requester gets
-  /// no ACAO header at all, so the browser blocks reading whatever the
-  /// door answered - the code stays the gate, but a vouched-for origin is
-  /// what makes the door readable at all, and a pairing refusal never
-  /// doubles as a discovery channel. It never settles a command admission
-  /// (the request runs no command) and never fires the non-root path
-  /// warning (a registered route, not a stray path).
+  /// the protection's gate, and answers with the bound token - or with
+  /// the gate's rejection - or with `202 {"ok":true,"pending":true}`
+  /// while the host's confirmation question is open (the page re-sends
+  /// the same code until the token or the refusal is ready). The reply
+  /// echoes CORS for an origin the pairing policy qualifies, and for no
+  /// one else: an unqualified requester gets no ACAO header at all, so
+  /// the browser blocks reading whatever the door answered - the code
+  /// stays the gate, but a vouched-for origin is what makes the door
+  /// readable at all, and a pairing refusal never doubles as a discovery
+  /// channel. It never settles a command admission (the request runs no
+  /// command) and never fires the non-root path warning (a registered
+  /// route, not a stray path).
   Future<void> _handlePairing(
     HttpRequest request,
     HttpResponse response,
@@ -3982,7 +3985,18 @@ class LocalIntakeServer {
       );
       return;
     }
-    final result = protection.pair(origin: origin, code: code);
+    final result = await protection.pair(origin: origin, code: code);
+    // السؤال معلق على المضيف: ‏202 ليست رفضاً فلا تُعدّ ولا تدخل سجل
+    // الرموز — الصفحة تعيد الإرسال بالرمز نفسه حتى التوكن أو الرفض
+    if (result.isPending) {
+      await _reply(
+        response,
+        status: HttpStatus.accepted,
+        json: const {'ok': true, 'pending': true},
+        bodyFullyRead: true,
+      );
+      return;
+    }
     final rejection = result.rejection;
     if (rejection != null) {
       final waitMs = rejection.retryAfterMs;

@@ -7,10 +7,15 @@
 // token_required).
 //
 // شغّله من جذر الحزمة: dart run example/pairing_page.dart
-// ثم من صفحتك على الأصل المدرج: POST /pair بالرمز المعروض ثم وقّع كل
-// أمر بالإثبات (شاهد بنية الإثبات في الدالة pairProof أدناه — هي نفسها
-// المقتطف الجافسكرپتي في قسم الاقتران بالدليل، مترجمة إلى دارت خالص).
+// ثم من صفحتك على الأصل المدرج: POST /pair بالرمز المعروض — فتقرأ 202
+// pending ما دام سؤال التأكيد مفتوحاً على شاشة المضيف (يعرض الأصل
+// وجملة «إن لم تبدأ الاقتران الآن لهذا الموقع، فارفض» وتُغلق نافذته
+// عند decideBy)، وبعد موافقتك تعيد الإرسال بالرمز نفسه فتأخذ التوكن،
+// ثم وقّع كل أمر بالإثبات (شاهد بنية الإثبات في الدالة pairProof
+// أدناه — هي نفسها المقتطف الجافسكرپتي في قسم الاقتران بالدليل،
+// مترجمة إلى دارت خالص).
 // بلا مستخدم: dart run example/pairing_page.dart --self-check
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -22,6 +27,39 @@ const _demoPageOrigin = 'https://desk.example';
 const _acceptedCommands = {'HELLO'};
 // سقف الانتظار على كل فحص — الفشل الصادق أسرع من التعليق.
 const _replyBudget = Duration(seconds: 5);
+
+/// Reads the host's answer from the terminal with the question window
+/// closing at [closesAt]: no answer by then is a refusal - the prompt
+/// never outlives its question, and a window past `request.decideBy`
+/// must not stay open showing a dead question.
+Future<bool> _readApproval({required DateTime closesAt}) async {
+  final answer = Completer<bool>();
+  final window = Timer(closesAt.difference(DateTime.now()), () {
+    if (!answer.isCompleted) answer.complete(false);
+  });
+  late final StreamSubscription<List<int>> sub;
+  sub = stdin.listen(
+    (chunk) {
+      final line = utf8.decode(chunk).trim().toLowerCase();
+      if (line.isEmpty) return;
+      if (!answer.isCompleted) {
+        answer.complete(line == 'y' || line == 'yes');
+      }
+    },
+    onDone: () {
+      if (!answer.isCompleted) answer.complete(false);
+    },
+    onError: (Object _) {
+      if (!answer.isCompleted) answer.complete(false);
+    },
+  );
+  try {
+    return await answer.future;
+  } finally {
+    window.cancel();
+    await sub.cancel();
+  }
+}
 
 // ما يلي هو رياضيات الإثبات من طرف الصفحة: WebCrypto في المتصفح، وهنا
 // نظيرتها بدارت خالص لأن مثالاً لا تبعيات له. SHA-256 ثم HMAC مكتوبة
@@ -245,7 +283,10 @@ Future<bool> _runSelfCheck() async {
   }
 
   // البيانات التجريدية داخل المثال: رمز جلسة الاقتران يُقرأ من ما يعرضه
-  // المضيف على طرفيته (PairingOffer.code) — كما يقرأه الإنسان على الشاشة
+  // المضيف على طرفيته (PairingOffer.code) — كما يقرأه الإنسان على الشاشة.
+  // وسؤال التأكيد يمرّ بطريقه الحقيقي: نداء المضيف يعيد Future فيقرأ
+  // السلك 202 pending، والجواب المحاكى يُسلَّم بعد قراءة الـ202
+  Completer<bool>? pendingQuestion;
   final protection = IntakeProtection(telemetry: const SilentTelemetry())
     ..update(
       policy: const OriginPolicy(
@@ -258,6 +299,20 @@ Future<bool> _runSelfCheck() async {
         '[host] paired ${info.origin} (id ${info.pairingId}, '
         'expires in ${info.expiresInSeconds}s)',
       ),
+      onPairingRequest: (request) {
+        stdout.writeln(
+          '[host] pairing confirmation from ${request.origin} — if you '
+          'did not start pairing from this site just now, refuse',
+        );
+        final answer = Completer<bool>();
+        pendingQuestion = answer;
+        // نافذة السؤال تُغلق عند request.decideBy: سؤال بلا جواب يرفض
+        // نفسه عندها — والمؤقّت يُلغى عند الجواب أياً كان
+        final window = Timer(request.decideBy.difference(DateTime.now()), () {
+          if (!answer.isCompleted) answer.complete(false);
+        });
+        return answer.future.whenComplete(window.cancel);
+      },
     );
   final bridge = LocalIntakeServer(
     onCommand: (cmd) async {
@@ -322,17 +377,43 @@ Future<bool> _runSelfCheck() async {
       origin: _demoPageOrigin,
       body: '{"pairingCode":"${offer.code}"}',
     );
-    final paired = pairStatus == 200
+    final pendingShape = pairStatus == 202
         ? jsonDecode(pairBody) as Map<String, dynamic>
         : <String, dynamic>{};
     check(
-      'the displayed code pairs the page: a token bound to its origin '
-          'and a pairing id come back',
-      pairStatus == 200 &&
+      'the correct code first reads 202 pending: the host question is '
+          'open, so the reply carries {"ok":true,"pending":true} and no '
+          'token',
+      pairStatus == 202 &&
+          pendingShape['ok'] == true &&
+          pendingShape['pending'] == true &&
+          !pendingShape.containsKey('token'),
+      'answered $pairStatus ${pairBody.trim()}',
+    );
+    // جواب المستخدم المحاكى: الموافقة تُسلَّم بعد قراءة الـ202 فيتم
+    // الاستكمال بطريقه الحقيقي، ثم تعيد الصفحة الإرسال بالرمز نفسه
+    final question = pendingQuestion;
+    if (question != null && !question.isCompleted) {
+      question.complete(true);
+    }
+    final (tokenStatus, tokenBody, _) = await _send(
+      client,
+      port,
+      path: '/pair',
+      origin: _demoPageOrigin,
+      body: '{"pairingCode":"${offer.code}"}',
+    );
+    final paired = tokenStatus == 200
+        ? jsonDecode(tokenBody) as Map<String, dynamic>
+        : <String, dynamic>{};
+    check(
+      'after the host approves, the same code re-delivers the token '
+          'bound to its origin and a pairing id',
+      tokenStatus == 200 &&
           paired['ok'] == true &&
           RegExp(r'^[0-9a-f]{64}$').hasMatch('${paired['token']}') &&
           RegExp(r'^[0-9a-f]{16}$').hasMatch('${paired['pairingId']}'),
-      'answered $pairStatus ${pairBody.trim()}',
+      'answered $tokenStatus ${tokenBody.trim()}',
     );
 
     // الطلب الموقَّع: إثبات مستقل البناء يُقبَل من مدقّق الجسر
@@ -407,6 +488,21 @@ Future<void> main(List<String> args) async {
         '[host] paired ${info.origin} (id ${info.pairingId}, '
         'expires in ${info.expiresInSeconds}s)',
       ),
+      // سؤال التأكيد على قناة المضيف هو: الأصل كما وصل، وجملة الرفض،
+      // ونافذة تُغلق عند request.decideBy — بعده لا جواب يُعمل به
+      onPairingRequest: (request) async {
+        stdout.writeln(
+          '[host] pairing confirmation from ${request.origin} — if you '
+          'did not start pairing from this site just now, refuse',
+        );
+        stdout.writeln(
+          '[host] the question closes at '
+          '${request.decideBy.toIso8601String()} (no answer by then is a '
+          'refusal)',
+        );
+        stdout.write('[host] approve? [y/N] > ');
+        return _readApproval(closesAt: request.decideBy);
+      },
     );
   final server = LocalIntakeServer(
     onCommand: (cmd) async {

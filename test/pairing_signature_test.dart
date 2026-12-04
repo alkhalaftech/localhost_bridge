@@ -51,7 +51,7 @@ class _Rec extends BridgeTelemetry {
 
 // يُقترن أصلاً مؤهلاً ويعيد الكائن مع ثنائية الإثبات الصادرة — الشاهد
 // يبني تواقيعه عليها بنفس طريقة الصفحة حرفا
-(IntakeProtection, String, String) _strictPaired({_Rec? rec}) {
+Future<(IntakeProtection, String, String)> _strictPaired({_Rec? rec}) async {
   final protection = IntakeProtection(telemetry: rec, nowMs: () => _clockMs[0])
     ..update(
       policy: const OriginPolicy(
@@ -64,9 +64,11 @@ class _Rec extends BridgeTelemetry {
       ),
       token: _t64,
     )
-    ..enablePairing();
+    // موافقة آلية متزامنة: موضوع هذا الملف التوقيع وذاكرة الإعادة لا
+    // نافذة السؤال
+    ..enablePairing(onPairingRequest: (request) => true);
   final offer = protection.startPairing();
-  final out = protection.pair(
+  final out = await protection.pair(
     origin: 'https://portal.example',
     code: offer.code,
   );
@@ -112,7 +114,7 @@ void main() {
 
   test('a paired page signs its command: the proof admits '
       'originWithPairedToken over a qualified origin', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     final proof = _sign(token: token, pairingId: pairingId);
     final a = await pr.admit(
       origin: 'https://portal.example',
@@ -129,7 +131,7 @@ void main() {
 
   test('a replayed signature is refused pair_signature_replay: the same '
       'proof never proves twice', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     final proof = _sign(token: token, pairingId: pairingId);
     final first = await pr.admit(
       origin: 'https://portal.example',
@@ -174,7 +176,7 @@ void main() {
     // بالإثبات الكامل لا بالطابع وحده، فلا يُرفض الأمر الثاني زورا
     // بإعادةٍ لم تحدث (وهذا بعينه كان يسقط الشاهد السابق على عدّاء
     // بطيء حيث تُوقَّع الطلبات الثلاثة داخل مِلّي واحد)
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     final stamp = DateTime.now().millisecondsSinceEpoch;
     final first = await pr.admit(
       origin: 'https://portal.example',
@@ -211,7 +213,7 @@ void main() {
 
   test('a stale signature (outside the skew window) is refused as a replay '
       'even though the signature itself is valid', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     final stale = _sign(
       token: token,
       pairingId: pairingId,
@@ -230,7 +232,7 @@ void main() {
     'rejection - no token verdict ever reaches an unqualified origin',
     () async {
       final rec = _Rec();
-      final (pr, tokenA, idA) = _strictPaired(rec: rec);
+      final (pr, tokenA, idA) = await _strictPaired(rec: rec);
       // إثبات الأصل A يقدمه الأصل B: رفض الأصل يجيب لا رمز التوقيع —
       // لا قناة استطلاع تعرف صحة التوقيع على أصل غير مؤهل
       final bProof = _sign(token: tokenA, pairingId: idA);
@@ -253,7 +255,10 @@ void main() {
         token: _t64,
       );
       final bOffer = pr.startPairing();
-      final b = pr.pair(origin: 'https://other.example', code: bOffer.code);
+      final b = await pr.pair(
+        origin: 'https://other.example',
+        code: bOffer.code,
+      );
       expect(b.rejection, isNull);
       final crossProof = _sign(token: b.token!, pairingId: b.pairingId!);
       final cross = await pr.admit(
@@ -273,7 +278,7 @@ void main() {
 
   test('a tampered signature is refused token_required with no oracle about '
       'which byte broke it', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     final proof = _sign(token: token, pairingId: pairingId);
     // قلب بايت واحد في التوقيع
     final parts = proof.split('.');
@@ -304,7 +309,7 @@ void main() {
 
   test('a paired binding past its lifetime refuses: the proof expires with '
       'its record', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     _clockMs[0] += 24 * 60 * 60 * 1000 + 1;
     final proof = _sign(token: token, pairingId: pairingId);
     final a = await pr.admit(
@@ -318,7 +323,7 @@ void main() {
     // في كل الأحوال (فشل مغلق)
     expect(pr.pairedCount, 1, reason: 'the read never sweeps - pure read');
     final fresh = pr.startPairing();
-    pr.pair(origin: 'https://portal.example', code: fresh.code);
+    await pr.pair(origin: 'https://portal.example', code: fresh.code);
     expect(
       pr.pairedCount,
       1,
@@ -328,7 +333,7 @@ void main() {
 
   test('revocation kills the proof at once: the next signed request is '
       'refused token_required', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     pr.revokePairedOrigin('https://portal.example');
     final proof = _sign(token: token, pairingId: pairingId);
     final a = await pr.admit(
@@ -343,7 +348,7 @@ void main() {
     'the shared token stays a valid proof, and the paired token never '
     'travels raw: the token header matches the shared secret alone',
     () async {
-      final (pr, pairedToken, _) = _strictPaired();
+      final (pr, pairedToken, _) = await _strictPaired();
       // التوكن المشترك فوق المؤهل: الطبقتان معا كما كان
       final shared = await pr.admit(
         origin: 'https://portal.example',
@@ -364,7 +369,7 @@ void main() {
   test('the wire round trip: a paired page sends and reads, the replay is '
       'refused on the wire, the proofless page reads token_required', () async {
     final rec = _Rec();
-    final (pr, token, pairingId) = _strictPaired(rec: rec);
+    final (pr, token, pairingId) = await _strictPaired(rec: rec);
     final commandPaths = <IntakeAdmissionPath?>[];
     final srv = LocalIntakeServer(
       telemetry: rec,
@@ -436,7 +441,7 @@ void main() {
 
   test('the replay cache is capped at 4,096 entries: a stamp flood never '
       'opens a replay window', () async {
-    final (pr, token, pairingId) = _strictPaired();
+    final (pr, token, pairingId) = await _strictPaired();
     // طوابع فريدة محكومة داخل نافذة الانحراف: كل توقيع صحيح يسجل طابعه
     final base = DateTime.now().millisecondsSinceEpoch;
     var accepted = 0;

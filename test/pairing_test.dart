@@ -58,7 +58,9 @@ IntakeProtection _listed({List<_Rec>? recs}) {
       ),
       token: _t64,
     )
-    ..enablePairing();
+    // موافقة آلية متزامنة: الشاهد عن دورة الرمز والتوكن لا عن نافذة
+    // السؤال — وقصة التأكيد نفسها شاهدها pairing_confirm_test
+    ..enablePairing(onPairingRequest: (request) => true);
 }
 
 void main() {
@@ -134,11 +136,18 @@ void main() {
   test('a correct code yields an origin-bound token with an honest expiry, '
       'and onPaired names the origin', () async {
     final paired = <PairingInfo>[];
-    final pr = _listed()..enablePairing(onPaired: paired.add);
+    final pr = _listed()
+      ..enablePairing(
+        onPairingRequest: (request) => true,
+        onPaired: paired.add,
+      );
     final offer = pr.startPairing();
     expect(offer.code, matches(RegExp(r'^[0-9]{6}$')));
     expect(offer.expiresInSeconds, 120);
-    final out = pr.pair(origin: 'https://portal.example', code: offer.code);
+    final out = await pr.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
+    );
     expect(out.rejection, isNull);
     expect(out.token, matches(RegExp(r'^[0-9a-f]{64}$')));
     expect(out.pairingId, matches(RegExp(r'^[0-9a-f]{16}$')));
@@ -149,24 +158,29 @@ void main() {
     expect(pr.pairedCount, 1);
   });
 
-  test(
-    'the same code a second time is refused: the code is one-time',
-    () async {
-      final pr = _listed();
-      final offer = pr.startPairing();
-      expect(
-        pr.pair(origin: 'https://portal.example', code: offer.code).rejection,
-        isNull,
+  test('the same code re-delivers the same token to the bound origin while '
+      'the session lives, and onPaired never fires twice', () async {
+    final paired = <PairingInfo>[];
+    final pr = _listed()
+      ..enablePairing(
+        onPairingRequest: (request) => true,
+        onPaired: paired.add,
       );
-      final second = pr.pair(
-        origin: 'https://portal.example',
-        code: offer.code,
-      );
-      expect(second.rejection?.code, 'pair_code_invalid');
-      expect(second.rejection!.status, 403);
-      expect(second.token, isNull);
-    },
-  );
+    final offer = pr.startPairing();
+    final first = await pr.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
+    );
+    expect(first.rejection, isNull);
+    final second = await pr.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
+    );
+    expect(second.rejection, isNull);
+    expect(second.token, first.token);
+    expect(second.pairingId, first.pairingId);
+    expect(paired, hasLength(1), reason: 'the hooks fire once, at approval');
+  });
 
   test(
     'an expired code is refused pair_code_expired and frees its session',
@@ -174,56 +188,74 @@ void main() {
       final pr = _listed();
       final offer = pr.startPairing();
       _clockMs[0] += 120_001; // جلسة انقضت عمرها كاملا
-      final out = pr.pair(origin: 'https://portal.example', code: offer.code);
+      final out = await pr.pair(
+        origin: 'https://portal.example',
+        code: offer.code,
+      );
       expect(out.rejection?.code, 'pair_code_expired');
       expect(out.rejection!.status, 403);
       // الجلسة الميتة خرجت: رمز جديد يعمل فورا بعدها
       final fresh = pr.startPairing();
-      expect(
-        pr.pair(origin: 'https://portal.example', code: fresh.code).rejection,
-        isNull,
+      final reborn = await pr.pair(
+        origin: 'https://portal.example',
+        code: fresh.code,
       );
+      expect(reborn.rejection, isNull);
     },
   );
 
-  test('code guessing is budget-bound: five wrong attempts per pairing '
-      'session, then 429 with the honest remaining session wait', () async {
-    final recs = <_Rec>[];
-    final pr = _listed(recs: recs);
-    final offer = pr.startPairing();
-    for (var i = 0; i < 5; i++) {
-      final out = pr.pair(origin: 'https://portal.example', code: '00000$i');
-      expect(out.rejection?.code, 'pair_code_invalid', reason: 'attempt $i');
-    }
-    final over = pr.pair(origin: 'https://portal.example', code: '999999');
-    expect(over.rejection?.code, 'pair_budget_exceeded');
-    expect(over.rejection!.status, 429);
-    expect(
-      over.rejection!.retryAfterMs,
-      isNotNull,
-      reason: 'the wait names the remaining life of the live session',
-    );
-    expect(over.rejection!.retryAfterMs!, lessThanOrEqualTo(120_000));
-    // الرمز الصحيح نفسه فوق الميزانية لا يُقارن: الميزانية تحسم قبله
-    final spent = pr.pair(origin: 'https://portal.example', code: offer.code);
-    expect(spent.rejection?.code, 'pair_budget_exceeded');
-    // والميزانية لكل جلسة: جلسة جديدة بميزانيتها الكاملة
-    final fresh = pr.startPairing();
-    expect(
-      pr.pair(origin: 'https://portal.example', code: fresh.code).rejection,
-      isNull,
-    );
-    // والرفض المكتوم مرئي: سطر أمني يحمل رمز الجلسة والأصل
-    expect(
-      recs.single.warns.any(
-        (w) =>
-            w.contains('pair_budget_exceeded') ||
-            w.contains('pair_code_invalid'),
-      ),
-      isTrue,
-      reason: 'denial is never silent - the pairing gate counts and logs',
-    );
-  });
+  test(
+    'code guessing is budget-bound: five wrong attempts per origin, '
+    'then 429 for that origin with the honest remaining session wait',
+    () async {
+      final recs = <_Rec>[];
+      final pr = _listed(recs: recs);
+      final offer = pr.startPairing();
+      for (var i = 0; i < 5; i++) {
+        final out = await pr.pair(
+          origin: 'https://portal.example',
+          code: '00000$i',
+        );
+        expect(out.rejection?.code, 'pair_code_invalid', reason: 'attempt $i');
+      }
+      final over = await pr.pair(
+        origin: 'https://portal.example',
+        code: '999999',
+      );
+      expect(over.rejection?.code, 'pair_budget_exceeded');
+      expect(over.rejection!.status, 429);
+      expect(
+        over.rejection!.retryAfterMs,
+        isNotNull,
+        reason: 'the wait names the remaining life of the live session',
+      );
+      expect(over.rejection!.retryAfterMs!, lessThanOrEqualTo(120_000));
+      // الرمز الصحيح نفسه فوق ميزانية هذا الأصل لا يُقارن: الميزانية تحسم
+      // قبله — للأصل المنفق وحده
+      final spent = await pr.pair(
+        origin: 'https://portal.example',
+        code: offer.code,
+      );
+      expect(spent.rejection?.code, 'pair_budget_exceeded');
+      // والميزانية لكل أصل لكل جلسة: جلسة جديدة بخريطتها الكاملة للأصل
+      final fresh = pr.startPairing();
+      final reborn = await pr.pair(
+        origin: 'https://portal.example',
+        code: fresh.code,
+      );
+      expect(reborn.rejection, isNull);
+      // والرفض المكتوم مرئي: سطر أمني يحمل رمز الجلسة والأصل
+      expect(
+        recs.single.warns.any(
+          (w) =>
+              w.contains('pair_budget_exceeded') ||
+              w.contains('pair_code_invalid'),
+        ),
+        isTrue,
+        reason: 'denial is never silent - the pairing gate counts and logs',
+      );
+    },
+  );
 
   test('a new pairing session after a spent one starts with its full '
       'five-attempt budget', () async {
@@ -237,24 +269,25 @@ void main() {
     final pr = _listed();
     final spent = pr.startPairing();
     for (var i = 0; i < 5; i++) {
-      final out = pr.pair(
+      final out = await pr.pair(
         origin: 'https://portal.example',
         code: wrong(spent.code, i),
       );
       expect(out.rejection?.code, 'pair_code_invalid', reason: 'attempt $i');
     }
-    expect(
-      pr
-          .pair(origin: 'https://portal.example', code: spent.code)
-          .rejection
-          ?.code,
-      'pair_budget_exceeded',
-      reason: 'the spent session refuses even its own correct code',
+    final spentOut = await pr.pair(
+      origin: 'https://portal.example',
+      code: spent.code,
     );
-    // جلسة جديدة برمز جديد: ميزانيتها الكاملة — خمسة أخطاء ثم القفل
+    expect(
+      spentOut.rejection?.code,
+      'pair_budget_exceeded',
+      reason: 'the spent origin is refused even its own correct code',
+    );
+    // جلسة جديدة برمز جديد: ميزانية الأصل كاملة فيها — خمسة أخطاء ثم القفل
     final fresh = pr.startPairing();
     for (var i = 0; i < 5; i++) {
-      final out = pr.pair(
+      final out = await pr.pair(
         origin: 'https://portal.example',
         code: wrong(fresh.code, i),
       );
@@ -264,7 +297,7 @@ void main() {
         reason: 'attempt $i of the new session is still inside its budget',
       );
     }
-    final over = pr.pair(
+    final over = await pr.pair(
       origin: 'https://portal.example',
       code: wrong(fresh.code, 9),
     );
@@ -279,39 +312,48 @@ void main() {
       'code - one qualification source', () async {
     final pr = _listed();
     final offer = pr.startPairing();
-    final out = pr.pair(origin: 'https://stranger.example', code: offer.code);
+    final out = await pr.pair(
+      origin: 'https://stranger.example',
+      code: offer.code,
+    );
     expect(out.rejection?.code, 'origin_not_listed');
     expect(pr.pairedCount, 0);
     // والمحاولة نفسها لم تحرق الرمز: المؤهل يدخل بعدها بالرمز نفسه
-    expect(
-      pr.pair(origin: 'https://portal.example', code: offer.code).rejection,
-      isNull,
+    final reborn = await pr.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
     );
+    expect(reborn.rejection, isNull);
   });
 
   test('revoke kills the origin bindings at once; rotate revokes and offers '
       'a fresh code', () async {
     final revoked = <String>[];
-    final pr = _listed()..enablePairing(onPairedRevoke: revoked.add);
+    final pr = _listed()
+      ..enablePairing(
+        onPairingRequest: (request) => true,
+        onPairedRevoke: revoked.add,
+      );
     final offer = pr.startPairing();
-    pr.pair(origin: 'https://portal.example', code: offer.code);
+    await pr.pair(origin: 'https://portal.example', code: offer.code);
     expect(pr.pairedCount, 1);
     pr.revokePairedOrigin('https://portal.example');
     expect(pr.pairedCount, 0);
     expect(revoked, ['https://portal.example']);
     // والتدوير = إبطال + عرض جديد: ربط حي ثانٍ يموت بالتدوير
     final offer2 = pr.startPairing();
-    pr.pair(origin: 'https://portal.example', code: offer2.code);
+    await pr.pair(origin: 'https://portal.example', code: offer2.code);
     expect(pr.pairedCount, 1);
     final rotated = pr.rotatePairedOrigin('https://portal.example');
     expect(rotated.code, matches(RegExp(r'^[0-9]{6}$')));
     expect(pr.pairedCount, 0);
     expect(revoked.length, 2);
     // والرمز الجديد يعمل فورا بعد التدوير
-    expect(
-      pr.pair(origin: 'https://portal.example', code: rotated.code).rejection,
-      isNull,
+    final reborn = await pr.pair(
+      origin: 'https://portal.example',
+      code: rotated.code,
     );
+    expect(reborn.rejection, isNull);
   });
 
   test(
@@ -322,13 +364,17 @@ void main() {
       final saved = <(String, String, int)>[];
       final pr = _listed(recs: recs)
         ..enablePairing(
+          onPairingRequest: (request) => true,
           onPairedSave: (origin, token, lifetimeMs) async {
             saved.add((origin, token, lifetimeMs));
           },
           onPairedRevoke: (_) => throw StateError('host storage exploded'),
         );
       final offer = pr.startPairing();
-      final out = pr.pair(origin: 'https://portal.example', code: offer.code);
+      final out = await pr.pair(
+        origin: 'https://portal.example',
+        code: offer.code,
+      );
       expect(out.rejection, isNull);
       // الخطاف غير المتزامن حُوِي: انتظار دورة أحداث يثبت لا انهياراً
       await Future<void>.delayed(const Duration(milliseconds: 10));
@@ -350,7 +396,10 @@ void main() {
       'pairing id across restarts', () async {
     final pr = _listed();
     final offer = pr.startPairing();
-    final first = pr.pair(origin: 'https://portal.example', code: offer.code);
+    final first = await pr.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
+    );
     expect(first.rejection, isNull);
     // إقلاع جديد: كائن حماية جديد يعيد تسليح ما حفظه المضيف، ويعيد
     // معرف الاقتران المشتق — دالة التوكن حصرا فثابت عبر الإقلاعات
@@ -392,17 +441,23 @@ void main() {
     // التاسعة تدخل وتطرد الأقدم إدراجا
     pr.startPairing();
     // الأقدم مات بالطرد: pair برمزه جواب مجهول لا نجاح
-    final oldest = pr.pair(origin: 'https://portal.example', code: codes.first);
+    final oldest = await pr.pair(
+      origin: 'https://portal.example',
+      code: codes.first,
+    );
     expect(oldest.rejection?.code, 'pair_code_invalid');
     // والأحدث حي
-    final fresh = pr.pair(origin: 'https://portal.example', code: codes.last);
+    final fresh = await pr.pair(
+      origin: 'https://portal.example',
+      code: codes.last,
+    );
     expect(fresh.rejection, isNull);
     // والكنس عند الإدراج: ثمان جلسات انقضت ثم إدراج تاسع لا يراكم ميوتا
     _clockMs[0] += 200_000;
     for (var i = 0; i < 8; i++) {
       pr.startPairing();
     }
-    final expiredProbe = pr.pair(
+    final expiredProbe = await pr.pair(
       origin: 'https://portal.example',
       code: codes[1],
     );
@@ -414,7 +469,10 @@ void main() {
     final pr = _listed();
     for (var i = 0; i < 64; i++) {
       final offer = pr.startPairing();
-      final out = pr.pair(origin: 'https://portal.example', code: offer.code);
+      final out = await pr.pair(
+        origin: 'https://portal.example',
+        code: offer.code,
+      );
       expect(out.rejection, isNull, reason: 'pair $i');
       // سجل الأصل نفسه يُستبدل بإعادة الاقتران — لتكوين 64 مدخلاً حياً
       // نُقترن أصولاً مؤهلة مختلفة عبر موافقات محفوظة
@@ -427,7 +485,7 @@ void main() {
           token: _t64,
         );
         final offer2 = pr.startPairing();
-        final out2 = pr.pair(
+        final out2 = await pr.pair(
           origin: 'https://host$i.example',
           code: offer2.code,
         );
@@ -447,7 +505,10 @@ void main() {
       token: _t64,
     );
     final offer = pr.startPairing();
-    final out = pr.pair(origin: 'https://overflow.example', code: offer.code);
+    final out = await pr.pair(
+      origin: 'https://overflow.example',
+      code: offer.code,
+    );
     expect(out.rejection, isNull, reason: 'the 65th pairing still succeeds');
     expect(pr.pairedCount, lessThanOrEqualTo(64));
   });
@@ -497,6 +558,7 @@ void main() {
         token: _t64,
       )
       ..enablePairing(
+        onPairingRequest: (request) => true,
         onConsentSave: (origin, consent) => saved.add((origin, consent)),
       );
     final a = await pr.admit(origin: 'https://fresh.example');

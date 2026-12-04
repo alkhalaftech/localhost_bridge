@@ -871,17 +871,33 @@ class IntakeProtection {
   /// short by design: the user reads the code from the host screen now.
   static const _pairingTtlMs = 120_000;
 
-  /// The wrong-code guess budget, in wrong code attempts per pairing
-  /// session (the unit is written here): every wrong attempt is charged to
-  /// every live session - a guess could have been aimed at any of them -
-  /// so once a session has absorbed the budget, further attempts against
-  /// it answer `429 pair_budget_exceeded` with the session's honest
-  /// remainder. Per-session, never per-origin: on loopback the address is
-  /// one, and a per-origin split would hand a multi-page attacker one
-  /// fresh budget per forged origin. Above the budget the code is not
-  /// compared at all - the budget decides first, so the answer never
-  /// tells how close a guess was.
+  /// The wrong-code guess budget, in wrong code attempts per origin per
+  /// pairing session (the unit is written here): a wrong attempt is
+  /// charged to its own origin in every live session, so once an origin
+  /// has spent its five, further attempts from it alone answer
+  /// `429 pair_budget_exceeded` with the honest session remainder, and
+  /// every other origin keeps its own full budget. On loopback the
+  /// address is one, but the origin is the browser-enforced unit - a
+  /// forged Origin header cannot qualify for pairing under the standing
+  /// policy, so the per-origin split does not hand the attacker a fresh
+  /// budget per header. Above the budget the code is not compared at all
+  /// - the budget decides first, so the answer never tells how close a
+  /// guess was.
   static const _pairGuessBudget = 5;
+
+  /// The wrong-attempt total one pairing session absorbs across all
+  /// origins: reaching it kills the session outright at the fiftieth, so
+  /// the fifty-first wrong code finds an unknown code. The per-origin
+  /// budget above bounds one guesser; this ceiling bounds the swarm -
+  /// fifty distinct origins at one wrong attempt each. The per-session
+  /// per-origin map can therefore never grow past this many keys.
+  static const _maxSessionWrongAttempts = 50;
+
+  /// The confirmation window of one pairing question, in milliseconds:
+  /// the host is asked once and the question lives this long - a re-send
+  /// while it is pending re-reads pending, and past it (read on the
+  /// injected clock, never a timer) the question reads `pair_denied`.
+  static const _pairQuestionWindowMs = 60_000;
 
   /// Cap on paired-origin records (one binding per paired token): expired
   /// records are swept on insert; a 65th insert into a full house evicts
@@ -916,6 +932,16 @@ class IntakeProtection {
   /// Whether the pairing layer is armed right now.
   bool get pairingEnabled => _pairingArmed;
 
+  /// The host's confirmation callback for pairing: asked once per pairing
+  /// session with the question's [PairingRequest]. Return a `bool` and
+  /// the verdict rides the same call (the token, or `pair_denied`);
+  /// return a `Future<bool>` and the attempt parks as pending - the page
+  /// re-sends the same code until the future has completed and the
+  /// verdict is ready. A completion past the question window is ignored
+  /// (no token and no trace), and an error in the future inside the
+  /// window is a denial.
+  FutureOr<bool> Function(PairingRequest request)? onPairingRequest;
+
   /// Fired once per successful pairing with the bound origin.
   void Function(PairingInfo info)? onPaired;
 
@@ -936,10 +962,13 @@ class IntakeProtection {
 
   /// Arms the pairing layer: `POST /pair` starts answering on the server,
   /// bound tokens start counting, and the host's callbacks take their
-  /// seats. Calling it again re-arms with the new callbacks (the state
-  /// maps survive); [disablePairing] closes the route and drops the
-  /// bindings.
+  /// seats. Every pairing now passes the host's own confirmation -
+  /// [onPairingRequest] is the question the host answers (or parks as a
+  /// future) once per pairing session. Calling it again re-arms with the
+  /// new callbacks (the state maps survive); [disablePairing] closes the
+  /// route and drops the bindings.
   void enablePairing({
+    required FutureOr<bool> Function(PairingRequest request) onPairingRequest,
     void Function(PairingInfo info)? onPaired,
     Future<void> Function(String origin, String token, int lifetimeMs)?
     onPairedSave,
@@ -947,6 +976,7 @@ class IntakeProtection {
     void Function(String origin, OriginConsent consent)? onConsentSave,
   }) {
     _pairingArmed = true;
+    this.onPairingRequest = onPairingRequest;
     this.onPaired = onPaired;
     this.onPairedSave = onPairedSave;
     this.onPairedRevoke = onPairedRevoke;
@@ -958,6 +988,7 @@ class IntakeProtection {
   /// of everything else are untouched.
   void disablePairing() {
     _pairingArmed = false;
+    onPairingRequest = null;
     onPaired = null;
     onPairedSave = null;
     onPairedRevoke = null;
@@ -994,14 +1025,24 @@ class IntakeProtection {
   /// The pairing gate: the page's origin must qualify under the current
   /// policy (one qualification source - the same list / allow-all /
   /// remembered consent the admission paths read), then the code decides.
-  /// Every wrong attempt is charged to every live session; the code is
-  /// one-time; the issued token is bound to this origin, expires in 24
-  /// hours, and is revocable and rotatable by the host. Rejections here
-  /// count and log through the same throttled path as every other
-  /// rejection - denial is never silent. After [dispose] it throws
-  /// [StateError] - a disposed object judges no codes, matching the
-  /// admission path's `protection_disposed` refusal.
-  PairingOutcome pair({String? origin, required String code}) {
+  /// A code matching a live session asks the host once
+  /// ([onPairingRequest]): a synchronous answer decides in the same call
+  /// (the token, or `pair_denied`), a future parks the attempt as
+  /// pending and the page re-sends the same code until the answer has
+  /// completed - the token, or `pair_denied`, or pending again. Wrong
+  /// code attempts are charged to their own origin in every live session
+  /// (an origin past its five reads `429 pair_budget_exceeded` alone),
+  /// and a session dies outright at its fifty-wrong-attempt total. A
+  /// question past its one-minute window (read on the injected clock,
+  /// never a timer) reads `pair_denied`, and an answer completing after
+  /// the window issues nothing. The issued token is bound to the origin
+  /// the host was asked about, expires in 24 hours, and is revocable and
+  /// rotatable by the host. Rejections here count and log through the
+  /// same throttled path as every other rejection - denial is never
+  /// silent. After [dispose] it throws [StateError] - a disposed object
+  /// judges no codes, matching the admission path's
+  /// `protection_disposed` refusal.
+  Future<PairingOutcome> pair({String? origin, required String code}) async {
     if (_disposed) {
       throw StateError('the protection object is disposed - create a new one');
     }
@@ -1021,7 +1062,7 @@ class IntakeProtection {
         ),
       );
     }
-    // مقارنة الرمز سادة المقارنة الزمنية-الثابتة: الميزانية لكل جلسة هي
+    // مقارنة الرمز سادة المقارنة الزمنية-الثابتة: الميزانية لكل أصل هي
     // الحارس (خمس محاولات فأقل فضاء الرمز)، ومقارنة الزمن-الثابت هنا
     // كانت ستلوث عدّاد مقارنات التوكن بشاهد قبوله. البحث يشمل الجلسة
     // المنتهية بعد — رمز معروف انتهى عمره يُجاب برمز الانتهاء لا برمز
@@ -1045,25 +1086,26 @@ class IntakeProtection {
       );
     }
     if (matched == null) {
-      // ما لا يطابق حيّاً: الكنس أولا فيخرج الموتى قبل التسعير
+      // ما لا يطابق حيّاً: الكنس أولا فيخرج الموتى ويصير سؤالٌ جاوز
+      // حظّه مرفوضاً بالساعة المحقونة لا بمؤقت
       _sweepPairingSessions();
-      // محاولة خاطئة تُحسب على كل جلسة حية — كان يمكن أن تستهدف أيّها.
-      // الحكم قبل التسعير: المنفق هو من بلغ الميزانية قبل هذه المحاولة،
-      // فالمحاولات الخمس كلها تُجاب invalid والسادسة وحدها 429
-      var allSpent = _pairingSessions.isNotEmpty;
-      for (final session in _pairingSessions.values) {
-        if (session.wrongAttempts < _pairGuessBudget) allSpent = false;
-      }
+      // محاولة خاطئة تُحسب على أصله في كل جلسة حية — كان يمكن أن
+      // تستهدف أيّها. الحكم قبل التسعير: المنفق هو من بلغ الميزانية
+      // قبل هذه المحاولة، فالمحاولات الخمس كلها تُجاب invalid
+      // والسادسة وحدها 429 لذلك الأصل وحده
+      var thisOriginSpent = false;
       var longestRemainderMs = 0;
       for (final session in _pairingSessions.values) {
-        session.wrongAttempts++;
-        final remainder = session.expiresAtMs - _now;
-        if (remainder > longestRemainderMs) longestRemainderMs = remainder;
+        if ((session.wrongAttemptsByOrigin[key] ?? 0) >= _pairGuessBudget) {
+          thisOriginSpent = true;
+          final remainder = session.expiresAtMs - _now;
+          if (remainder > longestRemainderMs) longestRemainderMs = remainder;
+        }
       }
-      if (allSpent) {
+      if (thisOriginSpent) {
         _noteAuthority(
           'pairing refused: pair_budget_exceeded '
-          '($_pairGuessBudget wrong code attempts per pairing session)',
+          '($_pairGuessBudget wrong code attempts per origin)',
           origin,
         );
         return PairingOutcome.rejected(
@@ -1075,6 +1117,18 @@ class IntakeProtection {
           ),
         );
       }
+      // التسعير على كل جلسة حية، والجلسة التي بلغت خمسين محاولة كلياً
+      // تموت عندها — فالواحدة والخمسون تجد رمزاً مجهولاً
+      final dead = <_PairingSession>[];
+      for (final session in _pairingSessions.values) {
+        session.chargeWrongAttempt(key);
+        if (session.totalWrongAttempts >= _maxSessionWrongAttempts) {
+          dead.add(session);
+        }
+      }
+      for (final session in dead) {
+        _pairingSessions.remove(session.code);
+      }
       _noteAuthority('pairing refused: pair_code_invalid', origin);
       return const PairingOutcome.rejected(
         IntakeRejection(
@@ -1084,13 +1138,18 @@ class IntakeProtection {
         ),
       );
     }
+    // الجلسة الحية: سؤالها جاوز حظّه يصير مرفوضاً بالساعة المحقونة
+    if (matched.questionState == _PairingQuestionState.pending &&
+        _now >= matched.decideByMs!) {
+      matched.questionState = _PairingQuestionState.rejected;
+    }
     // الميزانية تحسم قبل أي مقارنة إضافية: فوقها الجواب لا يكشف قرب
-    // المحاولة من الهدف
-    if (matched.wrongAttempts >= _pairGuessBudget) {
+    // المحاولة من الهدف — للأصل الطالب وحده
+    if ((matched.wrongAttemptsByOrigin[key] ?? 0) >= _pairGuessBudget) {
       final remainder = matched.expiresAtMs - _now;
       _noteAuthority(
         'pairing refused: pair_budget_exceeded '
-        '($_pairGuessBudget wrong code attempts per pairing session)',
+        '($_pairGuessBudget wrong code attempts per origin)',
         origin,
       );
       return PairingOutcome.rejected(
@@ -1102,9 +1161,137 @@ class IntakeProtection {
         ),
       );
     }
-    // النجاح: الجلسة تموت بالاستهلاك (الرمز لمرة واحدة)، والتوكن المربوط
-    // يولد من مولده المستقل — لا اشتقاق من المفتاح المشترك إطلاقاً
-    _pairingSessions.remove(matched.code);
+    // الإعادة من أصل آخر: محاولة خاطئة على صاحبها ولا تمس السؤال
+    if (matched.boundOrigin != null && key != matched.boundOrigin) {
+      matched.chargeWrongAttempt(key);
+      if (matched.totalWrongAttempts >= _maxSessionWrongAttempts) {
+        _pairingSessions.remove(matched.code);
+      }
+      _noteAuthority('pairing refused: pair_code_invalid', origin);
+      return const PairingOutcome.rejected(
+        IntakeRejection(
+          403,
+          'pair_code_invalid',
+          'Unknown or already-used pairing code',
+        ),
+      );
+    }
+    switch (matched.questionState) {
+      case _PairingQuestionState.pending:
+        // الإعادة بالرمز نفسه والسؤال معلق: pending بلا سؤال ثانٍ
+        return const PairingOutcome.pending();
+      case _PairingQuestionState.approved:
+        // موافق: التوكن نفسه يُعاد تسليمه للأصل المربوط إلى انتهاء عمر
+        // الجلسة — احتياط لرد تالف، وبلا نداء ثانٍ للمضيف
+        return matched.granted!;
+      case _PairingQuestionState.rejected:
+        _noteAuthority(
+          'pairing refused: pair_denied (the host refused the pairing '
+          'confirmation)',
+          origin,
+        );
+        return const PairingOutcome.rejected(
+          IntakeRejection(403, 'pair_denied', _pairDeniedMessage),
+        );
+      case _PairingQuestionState.none:
+        break; // السؤال الأول أدناه
+    }
+    // السؤال الأول: يُربط بأول أصل أرسله ويُسأل المضيف مرة واحدة —
+    // والموعد الحائطي من الساعة المحقونة نفسها (وقت السؤال + ستون
+    // ثانية)، فنافذة المضيف تُغلق عنده ولا يُجاب سؤال مات
+    matched
+      ..boundOrigin = key
+      ..questionState = _PairingQuestionState.pending
+      ..askedAtMs = _now
+      ..decideByMs = _now + _pairQuestionWindowMs;
+    final request = PairingRequest(
+      origin: key,
+      decideBy: _pairQuestionDeadline(matched.askedAtMs!),
+    );
+    // نداء الموافقة مرة واحدة: استثناءه المتزامن رفض ولا يهرب خارج
+    // الباب، وجوابه المستقبلي يُعمل به في حدود الحظ لا بعده
+    var syncAnswer = false;
+    var callbackThrew = false;
+    Future<bool>? futureAnswer;
+    try {
+      final answer = onPairingRequest!(request);
+      if (answer is bool) {
+        syncAnswer = answer;
+      } else {
+        futureAnswer = answer;
+      }
+    } on Object {
+      callbackThrew = true;
+    }
+    if (futureAnswer != null) {
+      // أعاد Future فالجواب pending فوراً، واستكماله لا يُعمل به إلا
+      // والجلسة حية وسؤالها معلق والساعة داخل الحظ — وإلا فلا توكن ولا
+      // أثر؛ وخطأ مستقبله داخل الحظ رفض
+      final session = matched;
+      unawaited(
+        futureAnswer.then<void>(
+          (approved) => _applyConfirmation(session, approved),
+          onError: (Object _) => _applyConfirmation(session, false),
+        ),
+      );
+      return const PairingOutcome.pending();
+    }
+    // جواب متزامن (أو استثناء متزامن = رفض) فالنتيجة في الرحلة نفسها:
+    // التوكن أو pair_denied
+    final out = _applyConfirmation(matched, callbackThrew ? false : syncAnswer);
+    if (out.rejection != null) {
+      _noteAuthority(
+        'pairing refused: pair_denied (the host refused the pairing '
+        'confirmation)',
+        origin,
+      );
+    }
+    return out;
+  }
+
+  /// The neutral wire message of the `pair_denied` refusal - the host
+  /// declined, the window closed unanswered, or a late answer was
+  /// ignored; all three leave the code reading this refusal.
+  static const _pairDeniedMessage =
+      'Pairing refused by the host: declined, unanswered past the window, '
+      'or answered late';
+
+  /// Applies one confirmation answer to a live session: the token at
+  /// approval through the standing success path (the hooks fire once, at
+  /// approval), the rejected state otherwise. A late arrival - the
+  /// session gone, its question no longer pending, or the injected clock
+  /// past the window - is ignored: no token and no trace.
+  PairingOutcome _applyConfirmation(_PairingSession session, bool approved) {
+    if (!identical(_pairingSessions[session.code], session) ||
+        session.questionState != _PairingQuestionState.pending ||
+        _now >= session.decideByMs!) {
+      return const PairingOutcome.pending();
+    }
+    if (!approved) {
+      session.questionState = _PairingQuestionState.rejected;
+      return const PairingOutcome.rejected(
+        IntakeRejection(403, 'pair_denied', _pairDeniedMessage),
+      );
+    }
+    final granted = _issuePairedBinding(session.boundOrigin!);
+    if (granted.token != null) {
+      session
+        ..questionState = _PairingQuestionState.approved
+        ..granted = granted;
+    } else {
+      // تصادم المعرف عملياً مستحيل — الرفض الصاخب يجعل الرمز يقرأ
+      // pair_denied بعدها بدل انتظار إصدار ثانٍ
+      session.questionState = _PairingQuestionState.rejected;
+    }
+    return granted;
+  }
+
+  /// Issues the origin-bound pairing binding - the standing success path
+  /// verbatim: the token minted from its own generator (never derived
+  /// from the shared key), the loud id-collision refusal, the record
+  /// insert, and the hooks fired once at approval. The token binds to
+  /// the origin the host was asked about, character for character.
+  PairingOutcome _issuePairedBinding(String pairedOrigin) {
     final token = generateBridgeToken();
     final digest = hexEncode(sha256(utf8.encode(token)));
     final id = digest.substring(0, 16);
@@ -1126,7 +1313,7 @@ class IntakeProtection {
     }
     _insertPairedRecord(
       _PairedRecord(
-        origin: key,
+        origin: pairedOrigin,
         token: token,
         digest: digest,
         issuedAtMs: _now,
@@ -1135,7 +1322,7 @@ class IntakeProtection {
     );
     onPaired?.call(
       PairingInfo(
-        origin: key,
+        origin: pairedOrigin,
         pairingId: id,
         expiresInSeconds: _pairedTokenTtlMs ~/ 1000,
       ),
@@ -1143,12 +1330,32 @@ class IntakeProtection {
     _containHook(() {
       final hook = onPairedSave;
       if (hook == null) return null;
-      return Future<void>.sync(() => hook(key, token, _pairedTokenTtlMs));
-    }, origin: key);
+      return Future<void>.sync(
+        () => hook(pairedOrigin, token, _pairedTokenTtlMs),
+      );
+    }, origin: pairedOrigin);
     return PairingOutcome.paired(
       token: token,
       pairingId: id,
       expiresInSeconds: _pairedTokenTtlMs ~/ 1000,
+    );
+  }
+
+  /// The host-facing deadline of a question asked at [askedAtMs]: on the
+  /// injected clock the injected reading is taken as epoch milliseconds
+  /// (the test clock decides the wall meaning exactly); on the default
+  /// monotonic clock - a running measure, not a wall time - the deadline
+  /// is the real wall clock plus the window, the same instant the
+  /// internal window closes in real time. The window verdict itself
+  /// always reads the injected clock, never this DateTime.
+  DateTime _pairQuestionDeadline(int askedAtMs) {
+    if (_nowMs == null) {
+      return DateTime.now().add(
+        const Duration(milliseconds: _pairQuestionWindowMs),
+      );
+    }
+    return DateTime.fromMillisecondsSinceEpoch(
+      askedAtMs + _pairQuestionWindowMs,
     );
   }
 
@@ -1307,10 +1514,20 @@ class IntakeProtection {
         (host == 'localhost' || host == '127.0.0.1' || host == '::1');
   }
 
-  /// Sweeps expired sessions - on every insert and every read.
+  /// Sweeps expired sessions and rejects questions past their window -
+  /// on every insert and every read, by the injected clock, never a
+  /// timer.
   void _sweepPairingSessions() {
     final now = _now;
-    _pairingSessions.removeWhere((_, session) => now > session.expiresAtMs);
+    _pairingSessions.removeWhere((_, session) {
+      if (now > session.expiresAtMs) return true;
+      // من سؤاله جاوز حظّه يصير مرفوضاً — قراءة الساعة لا مؤقت
+      if (session.questionState == _PairingQuestionState.pending &&
+          now >= session.decideByMs!) {
+        session.questionState = _PairingQuestionState.rejected;
+      }
+      return false;
+    });
   }
 
   /// The pairing idle-sweep gate - at most once a second, driven by the
@@ -3683,15 +3900,62 @@ class _PairCheck {
   bool get ok => record != null;
 }
 
+/// The state of the one host confirmation question a session carries.
+enum _PairingQuestionState {
+  /// No code has matched this session yet - any qualified origin's first
+  /// correct code binds the question to itself.
+  none,
+
+  /// The host has been asked once and has not answered yet.
+  pending,
+
+  /// The host approved: the token is issued and re-delivered on re-send.
+  approved,
+
+  /// The host refused, the window closed unanswered, or the answer
+  /// arrived late - the code reads `pair_denied` to the end of its life.
+  rejected,
+}
+
 /// One live pairing session - a displayed code and its expiry, plus the
-/// wrong-attempt budget it absorbs (every wrong attempt anywhere is
-/// charged here too).
+/// confirmation question it carries (its bound origin, state, window,
+/// and the granted answer after approval), the wrong-attempt budget it
+/// absorbs per origin, and the total that kills it outright.
 class _PairingSession {
   _PairingSession(this.code, this.expiresAtMs);
 
   final String code;
   final int expiresAtMs;
-  int wrongAttempts = 0;
+
+  /// Wrong code attempts per origin inside THIS session - the budget
+  /// judges one origin's own guesses; the session total below bounds the
+  /// swarm.
+  final Map<String, int> wrongAttemptsByOrigin = <String, int>{};
+
+  /// The session's wrong-attempt total across origins: reaching the cap
+  /// kills the session at the fiftieth.
+  int totalWrongAttempts = 0;
+
+  /// The origin the confirmation question was bound to - the first
+  /// origin that sent the code; null until then.
+  String? boundOrigin;
+
+  /// The confirmation question: asked once, judged on the injected
+  /// clock (a question past its window reads rejected - never a timer).
+  _PairingQuestionState questionState = _PairingQuestionState.none;
+  int? askedAtMs;
+  int? decideByMs;
+
+  /// The issued answer at approval, re-delivered to the bound origin
+  /// until the session's life ends.
+  PairingOutcome? granted;
+
+  /// Charges one wrong code attempt to [originKey] in this session.
+  void chargeWrongAttempt(String originKey) {
+    wrongAttemptsByOrigin[originKey] =
+        (wrongAttemptsByOrigin[originKey] ?? 0) + 1;
+    totalWrongAttempts++;
+  }
 }
 
 /// One armed pairing binding - the token bound to the origin it paired
@@ -3762,7 +4026,8 @@ class PairingInfo {
 }
 
 /// The answer of one pairing attempt - either the rejection (status, code,
-/// message on the wire) or the issued binding. Exactly one side is set.
+/// message on the wire), the issued binding, or the pending answer parked
+/// on the host's confirmation. Exactly one of the three.
 class PairingOutcome {
   /// Builds a rejected attempt.
   const PairingOutcome.rejected(this.rejection)
@@ -3777,17 +4042,55 @@ class PairingOutcome {
     required this.expiresInSeconds,
   }) : rejection = null;
 
-  /// The pairing gate's rejection - null when the attempt paired.
+  /// Builds the pending answer: the host's confirmation callback returned
+  /// a future, so the verdict is not in this reply - the page reads
+  /// `202 {"ok":true,"pending":true}` and asks again with the same code
+  /// until the token or the refusal is ready.
+  const PairingOutcome.pending()
+    : rejection = null,
+      token = null,
+      pairingId = null,
+      expiresInSeconds = null;
+
+  /// Whether the attempt is parked on the host's confirmation - neither
+  /// paired nor rejected yet; the final verdict is read by re-sending the
+  /// same code.
+  bool get isPending => rejection == null && token == null;
+
+  /// The pairing gate's rejection - null when the attempt paired or is
+  /// pending.
   final IntakeRejection? rejection;
 
-  /// The origin-bound token (64 hex characters) - null on a rejection. It
-  /// signs requests (never travels raw after pairing day), expires on its
-  /// own, and is revocable and rotatable by the host.
+  /// The origin-bound token (64 hex characters) - null on a rejection or
+  /// a pending answer. It signs requests (never travels raw after
+  /// pairing day), expires on its own, and is revocable and rotatable by
+  /// the host.
   final String? token;
 
-  /// The public pairing identifier for the token - null on a rejection.
+  /// The public pairing identifier for the token - null on a rejection
+  /// or a pending answer.
   final String? pairingId;
 
-  /// The token lifetime in seconds - null on a rejection.
+  /// The token lifetime in seconds - null on a rejection or a pending
+  /// answer.
   final int? expiresInSeconds;
+}
+
+/// The host's confirmation question for one pairing attempt - what
+/// [IntakeProtection.enablePairing]'s onPairingRequest callback receives.
+/// The prompt closes at [decideBy]: a window still open past it shows a
+/// question that can no longer be answered.
+class PairingRequest {
+  /// Builds the question - the protection constructs it once per pairing
+  /// session, at the moment the correct code first matches.
+  const PairingRequest({required this.origin, required this.decideBy});
+
+  /// The normalized origin exactly as it arrived (punycode preserved) -
+  /// the bridge never decodes it; the token, when the host approves,
+  /// binds to this exact string, character for character.
+  final String origin;
+
+  /// Close the prompt window at this time, on the injected clock: an
+  /// answer that arrives after it is ignored.
+  final DateTime decideBy;
 }

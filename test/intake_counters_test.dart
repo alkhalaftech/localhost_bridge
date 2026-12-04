@@ -77,7 +77,8 @@ void main() {
     timeout: const Timeout(Duration(seconds: 20)),
     () async {
       final pr = _allowlist();
-      pr.enablePairing();
+      // موافقة آلية متزامنة: العدّ عن الرفض على المسار لا نافذة السؤال
+      pr.enablePairing(onPairingRequest: (r) => true);
       final srv = LocalIntakeServer(
         telemetry: _Rec(),
         correlationIdGenerator: _cid,

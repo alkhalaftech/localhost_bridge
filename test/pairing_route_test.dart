@@ -68,7 +68,8 @@ IntakeProtection _strictListed(_Rec rec) =>
         ),
         token: _t64,
       )
-      ..enablePairing();
+      // موافقة آلية متزامنة: موضوع هذا الملف السلك والعدّ لا نافذة السؤال
+      ..enablePairing(onPairingRequest: (request) => true);
 
 Future<(int, String, Map<String, String>)> _send(
   int port, {

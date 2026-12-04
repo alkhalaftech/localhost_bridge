@@ -391,7 +391,7 @@ void main() {
       config: const BridgeConfig(
         localPages: [BridgeLocalPage(path: '/ui', content: '<html></html>')],
       ),
-      armProtection: (p) => p.enablePairing(),
+      armProtection: (p) => p.enablePairing(onPairingRequest: (r) => true),
     );
     addTearDown(r.srv.stop);
     final origin = 'http://127.0.0.1:${r.srv.port}';

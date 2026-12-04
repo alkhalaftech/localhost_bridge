@@ -911,7 +911,8 @@ void main() {
     // ولا سطر قياس واحد يكتب عنها — إنكار صامت مقصود: الطرف البعيد لا
     // يكتب في سجل الجسر ولا يصرف ميزانية الكبح.
     final rec = _Rec();
-    final pr = _allowAll(rec)..enablePairing();
+    // موافقة آلية متزامنة: الشاهد عن بوابة الطرف البعيد لا نافذة السؤال
+    final pr = _allowAll(rec)..enablePairing(onPairingRequest: (r) => true);
     final mounted = _make(rec: rec, pr: pr);
     final door = await openDoor(mounted, bindAddress: InternetAddress.anyIPv4);
     final pb = door.port;

@@ -89,6 +89,7 @@ const Map<String, IntakeRejectSpec> intakeRejectionRegistry =
       'origin_unknown': IntakeRejectSpec(403),
       'pair_code_expired': IntakeRejectSpec(403),
       'pair_code_invalid': IntakeRejectSpec(403),
+      'pair_denied': IntakeRejectSpec(403),
       'pair_signature_replay': IntakeRejectSpec(403),
       'token_required': IntakeRejectSpec(403),
       'ws_auth_invalid': IntakeRejectSpec(403),

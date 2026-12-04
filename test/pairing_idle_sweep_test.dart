@@ -60,7 +60,8 @@ IntakeProtection _strictPaired() {
           ),
           token: _t64,
         )
-        ..enablePairing();
+        // موافقة آلية متزامنة: موضوع هذا الملف الكنس الخامل لا نافذة السؤال
+        ..enablePairing(onPairingRequest: (request) => true);
   return protection;
 }
 
@@ -98,7 +99,7 @@ void main() {
           // يقود كنس الخاملين على مرور الطلب
           policy: const OriginPolicy(allowAllHardened: true),
         )
-        ..enablePairing();
+        ..enablePairing(onPairingRequest: (request) => true);
       // المنتهية أولاً بعمر كامل، ثم الحية تولد بعد دقيقة فتعيش أبعد
       // من نقطة الكنس (لو ولدتا معاً في المللي-ثانية نفسها لموتا معاً)
       final expired = pr.startPairing();
@@ -115,7 +116,7 @@ void main() {
         fetchDest: 'empty',
       );
       drive.settle();
-      final dead = pr.pair(
+      final dead = await pr.pair(
         origin: 'https://portal.example',
         code: expired.code,
       );
@@ -126,7 +127,10 @@ void main() {
             'the idle sweep removed the expired session - the code is an '
             'unknown one now, not a known-but-expired one',
       );
-      final alive = pr.pair(origin: 'https://portal.example', code: live.code);
+      final alive = await pr.pair(
+        origin: 'https://portal.example',
+        code: live.code,
+      );
       expect(
         alive.token,
         isNotNull,
@@ -143,7 +147,7 @@ void main() {
     () async {
       final pr = _strictPaired();
       // الربط الحي أولاً بعمر كامل (24 ساعة)
-      final first = pr.pair(
+      final first = await pr.pair(
         origin: 'https://portal.example',
         code: pr.startPairing().code,
       );
@@ -171,7 +175,7 @@ void main() {
       // اقتران جديد بعد الكنس: بيته أُفرغ من الموتى فلا يُطرد الحي —
       // وكان الإدراج القديم يكنس المنتهية بنفسه، والحراسة الحقيقية أن
       // السجل الحي ما زال يوقّع بعد الدوران كله
-      final second = pr.pair(
+      final second = await pr.pair(
         origin: 'https://portal.example',
         code: pr.startPairing().code,
       );

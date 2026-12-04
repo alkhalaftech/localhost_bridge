@@ -6,6 +6,8 @@
 // والتوكن معاً (requireOriginWithToken) ويسلح الاقتران. لا إعداد هنا
 // يفتح allow-all ولا يسلح الاكتشاف — لا شكلاً ولا قيمة افتراضية.
 
+import 'dart:async';
+
 import 'bridge_telemetry.dart';
 import 'intake_protection.dart';
 
@@ -87,14 +89,18 @@ abstract final class BridgePresets {
   /// (empty by default: pages the bridge itself serves qualify on their
   /// own while the local-pages option is armed) with
   /// [OriginPolicy.requireOriginWithToken] on, and the pairing layer is
-  /// armed with the host's callbacks - `startPairing` shows a one-time
-  /// code, the page pairs at `POST /pair`, and the issued origin-bound
-  /// token signs every request afterwards. The shared [token] is the
-  /// bridge secret the proofs derive from and the direct path for
-  /// clients that carry origin plus token together - pass a
-  /// [generateBridgeToken] output, the only shape that builds.
+  /// armed with the host's callbacks - [onPairingRequest] is the host's
+  /// own confirmation asked once per pairing session (`startPairing`
+  /// shows a one-time code, the page pairs at `POST /pair` - the answer
+  /// a `bool` for the same call, a `Future<bool>` for the `202 pending`
+  /// re-send path), and the issued origin-bound token signs every
+  /// request afterwards. The shared [token] is the bridge secret the
+  /// proofs derive from and the direct path for clients that carry
+  /// origin plus token together - pass a [generateBridgeToken] output,
+  /// the only shape that builds.
   static IntakeProtection mobile({
     required String token,
+    required FutureOr<bool> Function(PairingRequest request) onPairingRequest,
     List<String> origins = const [],
     BridgeTelemetry? telemetry,
     void Function(PairingInfo info)? onPaired,
@@ -109,6 +115,7 @@ abstract final class BridgePresets {
         token: token,
       )
       ..enablePairing(
+        onPairingRequest: onPairingRequest,
         onPaired: onPaired,
         onPairedSave: onPairedSave,
         onPairedRevoke: onPairedRevoke,

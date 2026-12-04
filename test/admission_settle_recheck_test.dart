@@ -114,7 +114,7 @@ Future<Map<String, Object?>> _post(
 
 // يُقترن أصلاً مؤهلاً ويعيد الثنائية الصادرة - الشاهد يبني تواقيعه
 // بنفس طريقة الصفحة حرفا
-(IntakeProtection, String, String) _paired() {
+Future<(IntakeProtection, String, String)> _paired() async {
   final protection = IntakeProtection(telemetry: _Rec())
     ..update(
       policy: const OriginPolicy(
@@ -126,9 +126,10 @@ Future<Map<String, Object?>> _post(
       ),
       token: _t64,
     )
-    ..enablePairing();
+    // موافقة آلية متزامنة: موضوع هذا الملف إعادة فحص الوقائع لا نافذة السؤال
+    ..enablePairing(onPairingRequest: (r) => true);
   final offer = protection.startPairing();
-  final out = protection.pair(
+  final out = await protection.pair(
     origin: 'https://portal.example',
     code: offer.code,
   );
@@ -191,7 +192,7 @@ void main() {
 
   test('one pairing proof settling twice in parallel accepts once: the twin '
       'settles into the standing replay refusal', () async {
-    final (pr, token, pairingId) = _paired();
+    final (pr, token, pairingId) = await _paired();
     // التوقيع على المعرف نفسه الذي يدخل به الطلب — التوقيع يربط
     // الطلب كله
     final proof = _sign(
@@ -336,9 +337,12 @@ void main() {
         ),
         token: _t64,
       )
-      ..enablePairing();
+      ..enablePairing(onPairingRequest: (r) => true);
     final offer = pr.startPairing();
-    final granted = pr.pair(origin: 'https://portal.example', code: offer.code);
+    final granted = await pr.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
+    );
     expect(granted.rejection, isNull);
     final proof = _sign(token: granted.token!, pairingId: granted.pairingId!);
     final srv = LocalIntakeServer(

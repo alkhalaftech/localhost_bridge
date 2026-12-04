@@ -49,7 +49,8 @@ Future<TestBridge> start({
       policy: OriginPolicy(allowed: allowed, requireOriginWithToken: paired),
       token: _token,
     );
-  if (paired) c.protection.enablePairing();
+  // موافقة آلية متزامنة: موضوع هذا الملف القناة لا نافذة السؤال
+  if (paired) c.protection.enablePairing(onPairingRequest: (r) => true);
   c.srv = LocalIntakeServer(
     telemetry: const SilentTelemetry(),
     correlationIdGenerator: () => 'ws-1',
@@ -794,7 +795,7 @@ void main() {
     final c = await start(paired: true);
     try {
       final offer = c.protection.startPairing();
-      final outcome = c.protection.pair(
+      final outcome = await c.protection.pair(
         origin: 'https://portal.example',
         code: offer.code,
       );

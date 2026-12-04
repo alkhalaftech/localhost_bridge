@@ -417,13 +417,35 @@ async function signProof(tokenHex, pairingId, method, path, correlationId) {
     // منحببة تحت LAB-PAIRED:THREW وحده فيمحو بقيّة القصة ويخفي أي خطوة
     // انحجبت ولماذا — والمحجوب يبقى محجوباً مسمّى لا صامتاً
     let proof = null;
+    // إعادة الإرسال بعد الـ202 محدودة: نداء موافقة المضيف يعيد Future
+    // فيقرأ السلك 202 pending ثم التوكن على الإعادة — الطريق الحقيقي
+    // بحدّ إحباط لا انتظار مفتوح
+    const RESEND_LIMIT = 5;
+    const RESEND_GAP_MS = 250;
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const pairOnce = () => boundedFetch(ADMITTED_BRIDGE + '/pair', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({pairingCode: PAIRING_CODE}),
+        });
     try {
-      const pairRes = await boundedFetch(ADMITTED_BRIDGE + '/pair', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({pairingCode: PAIRING_CODE}),
-      });
-      const pairBody = await pairRes.json().catch(() => null);
+      let pairRes = await pairOnce();
+      let pairBody = await pairRes.json().catch(() => null);
+      if (pairRes.status === 202 && pairBody && pairBody.pending === true) {
+        mark('LAB-PAIR-PENDING:202');
+        for (let attempt = 1; attempt <= RESEND_LIMIT; attempt++) {
+          await sleepMs(RESEND_GAP_MS);
+          pairRes = await pairOnce();
+          pairBody = await pairRes.json().catch(() => null);
+          mark('LAB-PAIR-RESEND:' + attempt + ':' + pairRes.status);
+          if (pairRes.status !== 202) break;
+        }
+        if (pairRes.status === 202) {
+          mark('LAB-PAIR-STILL-PENDING:' + RESEND_LIMIT);
+        } else {
+          mark('LAB-PAIR-RESOLVED:' + pairRes.status);
+        }
+      }
       if (pairRes.status === 200 && pairBody && pairBody.token) {
         try {
           proof = await signProof(
@@ -687,7 +709,11 @@ Future<(LocalIntakeServer, int)> _startBridge({
     ),
     token: token,
   );
-  if (paired) protection.enablePairing();
+  // الموافقة مستقبلٌ يُجاب فوراً بعد الرحلة الأولى فيقرأ السلك 202 ثم
+  // التوكن على الإعادة — نداء المختبر يعيد Future فيمرّ الطريق الحقيقي
+  if (paired) {
+    protection.enablePairing(onPairingRequest: (request) async => true);
+  }
   final bridge = LocalIntakeServer(
     onCommand: (_) async {
       onCommand?.call();
@@ -1332,6 +1358,20 @@ void main() {
       );
       expect(
         dom,
+        contains('LAB-PAIR-PENDING:202\n'),
+        reason:
+            'the host confirmation rides a future, so the first pairing '
+            'answer is the honest 202 pending the page re-sends from',
+      );
+      expect(
+        dom,
+        contains('LAB-PAIR-RESOLVED:200\n'),
+        reason:
+            'the bounded re-send delivers the token once the host answer '
+            'has completed - the real confirmation path in a browser',
+      );
+      expect(
+        dom,
         contains('LAB-PAIRED:200:true\n'),
         reason:
             'the paired page pairs with the displayed code, signs with '
@@ -1399,6 +1439,16 @@ void main() {
       }
       expect(collected, hasLength(1), reason: 'the page reported exactly once');
       final marks = (collected.single['marks'] as List).cast<String>();
+      expect(
+        marks,
+        contains('LAB-PAIR-PENDING:202'),
+        reason: 'the collector received the 202 pending step by its name',
+      );
+      expect(
+        marks,
+        contains('LAB-PAIR-RESOLVED:200'),
+        reason: 'the collector received the bounded re-send resolution',
+      );
       expect(
         marks,
         contains('LAB-PAIRED:200:true'),
@@ -2156,6 +2206,20 @@ function wsScenario() {
     );
     expect(
       log,
+      contains('LAB-PAIR-PENDING:202\n'),
+      reason:
+          'the Firefox page reads the honest 202 pending first - the host '
+          'confirmation rides a future on this engine too',
+    );
+    expect(
+      log,
+      contains('LAB-PAIR-RESOLVED:200\n'),
+      reason:
+          'the bounded re-send delivers the token once the host answer '
+          'has completed',
+    );
+    expect(
+      log,
       contains('LAB-PAIRED:200:true\n'),
       reason:
           'the Firefox page pairs with the displayed code, signs with '
@@ -2215,6 +2279,16 @@ function wsScenario() {
     }
     expect(collected, hasLength(1), reason: 'the page reported exactly once');
     final marks = (collected.single['marks'] as List).cast<String>();
+    expect(
+      marks,
+      contains('LAB-PAIR-PENDING:202'),
+      reason: 'the collector received the 202 pending step by its name',
+    );
+    expect(
+      marks,
+      contains('LAB-PAIR-RESOLVED:200'),
+      reason: 'the collector received the bounded re-send resolution',
+    );
     expect(
       marks,
       contains('LAB-PAIRED:200:true'),

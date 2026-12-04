@@ -1,7 +1,7 @@
 // شاهد المحاكي — الاقتران على Android: يشغّل تركيب المختبر نفسه على
 // المضيف (جسر صارم بالاقتران المسلح + صفحة المختبر + مجمّع التقارير)
 // ويطبع أوامر adb reverse بالمنافذ الفعلية وعنوان الفتح، ثم ينتظر أعلام
-// الصفحة الأربعة من المجمع ويحسم PASS/INCOMPLETE بخروج واضح.
+// الصفحة الخمسة من المجمع ويحسم PASS/INCOMPLETE بخروج واضح.
 //
 // لماذا أداة مستقلة؟ منافذ المختبر ephemeral داخل الاختبار فلا تعرفها
 // أوامر adb، وكروم Android لا يفرغ DOM (لا --dump-dom) فالصفحة تعيد
@@ -56,13 +56,35 @@ async function signProof(tokenHex, pairingId, method, path, cid) {
 
 (async () => {
   mark('EMU-PAGE-ORIGIN:' + location.origin);
+  // حد إعادة الإرسال بعد الـ202: السؤال معلق على المضيف ويُجاب مستقبلاً
+  // فيمرّ الطريق الحقيقي — إعادة محدودة بالرمز نفسه حتى التوكن أو الرفض
+  // لا انتظار مفتوح، وكل خطوة بعلامتها المسمّاة
+  const RESEND_LIMIT = 5;
+  const RESEND_GAP_MS = 250;
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pairOnce = () => fetch(BRIDGE + '/pair', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pairingCode: PAIRING_CODE}),
+  });
   try {
-    const pairRes = await fetch(BRIDGE + '/pair', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({pairingCode: PAIRING_CODE}),
-    });
-    const pairBody = await pairRes.json().catch(() => null);
+    let pairRes = await pairOnce();
+    let pairBody = await pairRes.json().catch(() => null);
+    if (pairRes.status === 202 && pairBody && pairBody.pending === true) {
+      mark('EMU-PAIR-PENDING:202');
+      for (let attempt = 1; attempt <= RESEND_LIMIT; attempt++) {
+        await sleepMs(RESEND_GAP_MS);
+        pairRes = await pairOnce();
+        pairBody = await pairRes.json().catch(() => null);
+        mark('EMU-PAIR-RESEND:' + attempt + ':' + pairRes.status);
+        if (pairRes.status !== 202) break;
+      }
+      if (pairRes.status === 202) {
+        mark('EMU-PAIR-STILL-PENDING:' + RESEND_LIMIT);
+      } else {
+        mark('EMU-PAIR-RESOLVED:' + pairRes.status);
+      }
+    }
     if (pairRes.status === 200 && pairBody && pairBody.token) {
       const proof = await signProof(
           pairBody.token, pairBody.pairingId, 'POST', '/', 'emu-paired-1');
@@ -126,7 +148,9 @@ Future<void> main() async {
     policy: OriginPolicy(allowed: [pageOrigin], requireOriginWithToken: true),
     token: generateBridgeToken(),
   );
-  protection.enablePairing();
+  // الموافقة مستقبلٌ يُجاب فوراً بعد الرحلة الأولى فيقرأ السلك 202 ثم
+  // التوكن على الإعادة — الطريق الحقيقي للسؤال لا مختصر متزامن
+  protection.enablePairing(onPairingRequest: (request) async => true);
   final bridge = LocalIntakeServer(
     onCommand: (_) async => const CommandOutcome(ok: true),
     telemetry: const SilentTelemetry(),
@@ -183,6 +207,8 @@ Future<void> main() async {
   stdout.writeln('waiting for the page marks (Ctrl+C to abort)...');
 
   const wanted = <String>[
+    'EMU-PAIR-PENDING:202',
+    'EMU-PAIR-RESOLVED:200',
     'EMU-PAIRED:200:true',
     'EMU-REPLAY:403:pair_signature_replay',
     'EMU-BARE:403:token_required',

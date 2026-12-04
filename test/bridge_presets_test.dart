@@ -150,6 +150,8 @@ void main() {
     () async {
       final p = BridgePresets.mobile(
         token: _t64,
+        // موافقة آلية متزامنة: الشاهد عن الإعداد الجاهز لا نافذة السؤال
+        onPairingRequest: (request) => true,
         origins: ['https://portal.example'],
       );
       // السياسة الناتجة حرفاً: قائمة المضيف + الشرط المشترك (الأصل والتوكن معاً)،
@@ -189,11 +191,13 @@ void main() {
     () async {
       final p = BridgePresets.mobile(
         token: _t64,
+        // موافقة آلية متزامنة: الشاهد عن الإعداد الجاهز لا نافذة السؤال
+        onPairingRequest: (request) => true,
         origins: ['https://portal.example'],
       );
       final offer = p.startPairing();
       expect(offer.code, hasLength(6));
-      final outcome = p.pair(
+      final outcome = await p.pair(
         origin: 'https://portal.example',
         code: offer.code,
       );
@@ -202,7 +206,7 @@ void main() {
       expect(outcome.pairingId, isNotEmpty);
       expect(outcome.expiresInSeconds, greaterThan(0));
       // أصل غير مؤهل لا يقترن أبداً: بواب التأهيل واحد مع مسارات القبول
-      final stranger = p.pair(
+      final stranger = await p.pair(
         origin: 'https://stranger.example',
         code: offer.code,
       );
@@ -218,7 +222,12 @@ void main() {
         throwsA(isA<ArgumentError>()),
       );
       expect(
-        () => BridgePresets.mobile(token: 'short'),
+        // الرفض عند البناء عن شكل التوكن — والموافقة الآلية تمُرّ شرعياً
+        // كي لا يرفض البناء عن غيابها قبل حكم التوكن
+        () => BridgePresets.mobile(
+          token: 'short',
+          onPairingRequest: (request) => true,
+        ),
         throwsA(isA<ArgumentError>()),
       );
     },

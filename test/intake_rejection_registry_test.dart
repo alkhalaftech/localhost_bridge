@@ -270,8 +270,12 @@ IntakeProtection _discovery(Future<OriginConsent> Function(String) cb) =>
     );
 
 // قائمة صارمة بالاقتران مسلحا، على الساعة المحقونة نفسها التي يقرؤها
-// الخادم — شاهود ميزانية الرمز وانتهائه حتمية
-IntakeProtection _strictPairing() => IntakeProtection(nowMs: () => _clockMs[0])
+// الخادم — شاهود ميزانية الرمز وانتهائه حتمية. الموافقة الآلية المتزامنة
+// خيارا: مشاهد السلك عن الرموز والميزانية، ومشهد pair_denied وحده يمرر
+// نداء الرفض الصادق فيقرأ السلك رمزه
+IntakeProtection _strictPairing({
+  FutureOr<bool> Function(PairingRequest)? onPairingRequest,
+}) => IntakeProtection(nowMs: () => _clockMs[0])
   ..update(
     policy: const OriginPolicy(
       allowed: ['https://portal.example'],
@@ -279,7 +283,7 @@ IntakeProtection _strictPairing() => IntakeProtection(nowMs: () => _clockMs[0])
     ),
     token: _t64,
   )
-  ..enablePairing();
+  ..enablePairing(onPairingRequest: onPairingRequest ?? (request) => true);
 
 List<_Scenario> _scenarios() {
   final cases = <({String code, bool preBody, Future<_Walk> Function() run})>[];
@@ -563,6 +567,30 @@ List<_Scenario> _scenarios() {
     },
   ));
 
+  // 403 - the host's own refusal over a fully read body: the confirmation
+  // callback returns false synchronously, so even the correct code reads
+  // pair_denied and the same code keeps reading it
+  cases.add((
+    code: 'pair_denied',
+    preBody: false,
+    run: () async {
+      final pr = _strictPairing(onPairingRequest: (request) => false);
+      final srv = await _listen(_server(pr: pr));
+      final offer = pr.startPairing();
+      final link = await _Link.openFull(
+        srv.port,
+        _head(
+          srv.port,
+          path: '/pair',
+          origin: 'https://portal.example',
+          cl: 24,
+        ),
+        utf8.encode('{"pairingCode":"${offer.code}"}'),
+      );
+      return _Walk(srv, link, () async {}, preBody: false);
+    },
+  ));
+
   // 429 - the pairing budget over a fully read body
   cases.add((
     code: 'pair_budget_exceeded',
@@ -606,7 +634,10 @@ List<_Scenario> _scenarios() {
       final pr = _strictPairing();
       final srv = await _listen(_server(pr: pr));
       final offer = pr.startPairing();
-      final out = pr.pair(origin: 'https://portal.example', code: offer.code);
+      final out = await pr.pair(
+        origin: 'https://portal.example',
+        code: offer.code,
+      );
       // الإثبات الصالح يبنى بدوال الهضم نفسها كما يبنيه كود الصفحة: الطابع
       // من ساعة الجدار، والcanonical بنص التصميم، والمفتاح بايتات
       // التوكن الخام مفكوكة من الhex (النثر الحاكم للتصميم)
