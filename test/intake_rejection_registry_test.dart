@@ -567,9 +567,8 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 403 - the host's own refusal over a fully read body: the confirmation
-  // callback returns false synchronously, so even the correct code reads
-  // pair_denied and the same code keeps reading it
+  // رفض المضيف هو فوق جسم مقروء كلياً: نداء التأكيد المتزامن يرد false
+  // فيقرأ الرمز الصحيح نفسه pair_denied ويبقى الرمز يقرأه — الحالة 403
   cases.add((
     code: 'pair_denied',
     preBody: false,
