@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'bridge_config.dart';
 import 'bridge_telemetry.dart';
+import 'digest.dart';
 import 'guarded_telemetry.dart';
 import 'intake_invariants.dart';
 import 'intake_protection.dart';
@@ -55,15 +56,28 @@ class _NonJsonBodyException implements Exception {
 /// framework destroy the connection, and Linux and macOS answer that
 /// destroy with a reset that throws the reply away.
 class _BodyOutcome {
-  _BodyOutcome.text(String text) : body = text, binary = null, error = null;
+  _BodyOutcome.text(String text, this.rawBytes)
+    : body = text,
+      binary = null,
+      error = null;
   _BodyOutcome.bytes(Uint8List bytes)
     : body = null,
       binary = bytes,
+      rawBytes = bytes,
       error = null;
-  _BodyOutcome.rejected(this.error) : body = null, binary = null;
+  _BodyOutcome.rejected(this.error)
+    : body = null,
+      binary = null,
+      rawBytes = null;
 
   final String? body;
   final Uint8List? binary;
+
+  /// The incoming bytes exactly as they arrived - for the text path these
+  /// are what preceded the single UTF-8 decode, and the pairing proof's
+  /// body line is judged against their hash, never against the decoded
+  /// string's re-encoding.
+  final Uint8List? rawBytes;
   final Object? error;
 }
 
@@ -1271,7 +1285,9 @@ class LocalIntakeServer {
     // خطوة القبول الواحدة نفسها: الأصل بدرجته والتوكن والاقتران
     // ومعرف الارتباط، ثم التسوية عند بوابة القبول تهبط أثرها كما
     // يهبط لأي طلب HTTP (طوابع الحصص والإخفاق والسؤال وعدّ الرفض
-    // وسطره الأمني) — لا نسخة حماية ثانية
+    // وسطره الأمني) — لا نسخة حماية ثانية. والجسم هنا حاضر فتجزئته
+    // تمرّ مع الإثبات: التحقق كامل في مكانه قبل التسوية فلا إثبات
+    // يقبل دون توقيع جسمه الحاضر
     final cid = _sanitizeCorrelationId(
       correlationId.isEmpty ? null : correlationId,
     );
@@ -1280,6 +1296,7 @@ class LocalIntakeServer {
       bridgeToken: token,
       path: '/',
       pairingProof: pairingProof,
+      proofBodySha256: hexEncode(sha256(utf8.encode(body))),
       method: 'POST',
       correlationId: cid,
       originTrust: originTrust,
@@ -3292,11 +3309,15 @@ class LocalIntakeServer {
           // تجريه check القديمة (طوابع النوافذ، استهلاك المنحة، السؤال،
           // تحذيرات المراقبة، وعدّ الرفض وسطره الأمني). كل من رُفض قبله
           // — المهيّأ والطريقة المخالفة والمنشغل ومرفوض المضيف — لم
-          // يُسوِّ فلم يخلف شيئاً. وفرع الرفض نفسه مشترك مع صفحة
-          // الصحة (مساعد واحد لا نسخة ثانية)
-          admission.settle();
-          if (await _answerGateRejection(response, admission, origin)) {
-            return;
+          // يُسوِّ فلم يخلف شيئاً. والقبول بإثبات اقتران مؤجل التوقيع
+          // لا يُسوَّى هنا: توقيعه يحكَم بعد قراءة الجسم فلا طابع إعادة
+          // ولا حصة ولا سطر لإثبات لم يثبت جسمه بعد. وفرع الرفض نفسه
+          // مشترك مع صفحة الصحة (مساعد واحد لا نسخة ثانية)
+          if (!admission.awaitsBodyProof) {
+            admission.settle();
+            if (await _answerGateRejection(response, admission, origin)) {
+              return;
+            }
           }
           // الصدى بعد القبول للمؤهل وحده — قراءة من السجل: التوكن
           // يقبل عميلاً غير متصفحي أصله غير مدرج فلا يرى ACAO (لا يقرأه)،
@@ -3379,6 +3400,24 @@ class LocalIntakeServer {
           if (outcome.error != null) {
             await _replyBodyError(response, outcome.error!);
             return;
+          }
+          // القبول المؤجل يحكَم الآن: التوقيع على تجزئة البايتات الواردة
+          // حرفاً — ما قبل فك UTF-8 على النص، والبايتات الخام على
+          // الثنائي. فشل التحقق يرد token_required بلا أثر: لا تسوية
+          // فلا طابع إعادة ولا حصة ولا سطر لإثبات لم يثبت، والصدى تجىء
+          // فوق الرد من قراره المسجل كي يقرأه المؤهل ويعيد بالتوقيع
+          if (admission.awaitsBodyProof) {
+            final proved = admission.provesBody(outcome.rawBytes!);
+            if (!proved) {
+              await _replyRejection(
+                response,
+                code: 'token_required',
+                message: 'A token is required for this origin',
+                bodyFullyRead: true,
+              );
+              return;
+            }
+            admission.settle();
           }
           final List<String> payloads;
           final Uint8List? binaryBytes;
@@ -3913,13 +3952,32 @@ class LocalIntakeServer {
   // وحده يقرأ `{"ok":true}` حرفاً — بلا رقم إصدار ولا عدّادات ولا
   // تفاصيل، فالصفحة فحص حياة لا قناة بصمات — وغير المقبول يقرأ رفض
   // البوابة بلا صدى فيخفيه المتصفح كله. جسم GET لا يُقرأ على هذا المسار
-  // فيمر الرد على المقبس المنتزع بنمط بقية الردود المبكرة.
+  // فيمر الرد على المقبس المنتزع بنمط بقية الردود المبكرة. والقبول
+  // بإثبات اقتران مؤجل التوقيع يحكَم هنا على الفراغ: التحقق الذي لم
+  // يُقرأ له جسم على هذا المسار يحكَم على تجزئة الفراغ نفسها — فلا
+  // تسوية لإثبات لم يثبت، وفشله رفض البوابة الصادق بلا أثر.
   Future<void> _handleHealthPage(
     HttpRequest request,
     HttpResponse response,
     IntakeAdmission admission,
   ) async {
     final origin = _firstHeader(request, 'Origin');
+    if (admission.awaitsBodyProof) {
+      if (!admission.provesBody(const <int>[])) {
+        // عقد رفض البوابة نفسه: الصدى للمؤهل كي يقرأ رفضه ويعيد
+        // بالتوقيع، والرمز القائم لا رمز جديد
+        if (admission.echoesCors) {
+          _echoCors(response, origin, admitted: true);
+        }
+        await _replyRejection(
+          response,
+          code: 'token_required',
+          message: 'A token is required for this origin',
+          bodyFullyRead: false,
+        );
+        return;
+      }
+    }
     admission.settle();
     if (await _answerGateRejection(response, admission, origin)) {
       return;
@@ -4464,11 +4522,17 @@ class LocalIntakeServer {
     // بالاعتماد الذي حملته الرسالة، وتسويته يهبط أثره كأي طلب
     // (طوابع الإخفاق والقفل والحصص وأسطر الأمن) — لا منطق حماية
     // ثانٍ. وطلب الاعتماد إلزامياً هنا: الأصل المؤهل وحده لا يفتح
-    // قناة (demandCredential يجعل الإثبات باباً مفحوصاً حتماً)
+    // قناة (demandCredential يجعل الإثبات باباً مفحوصاً حتماً).
+    // ورسالة الاعتماد بلا جسم أمر: سطر الجسم في توقيعها تجزئة الفراغ
+    // الثابتة، وشهادة الاعتماد مفتاحها بايتات التوكن المقترن الخام
+    // المفكوكة من 64-hex — شكل المولد وحده (generateBridgeToken) لأن
+    // مفتاح التحقق يُفكّ من الhex فيلزم طرفا التوقيع اتفاقاً على
+    // البايتات ذاتها
     final authAdmission = await protection.admit(
       origin: origin,
       bridgeToken: authToken,
       pairingProof: authProof,
+      proofBodySha256: IntakeProtection.blankBodySha256,
       path: config.wsPath ?? '/',
       method: 'WS',
       correlationId: authCid,
@@ -4793,7 +4857,7 @@ class LocalIntakeServer {
     Timer? deadlineTimer;
     var settled = false;
 
-    void settle(Object? error, [Object? body]) {
+    void settle(Object? error, [Object? body, Uint8List? raw]) {
       if (settled) return;
       // كل حسم يلغي مؤقت الموعد — التفريغ بعده يملك مؤقته الخاص
       deadlineTimer?.cancel();
@@ -4803,7 +4867,7 @@ class LocalIntakeServer {
         done.complete(
           body is Uint8List
               ? _BodyOutcome.bytes(body)
-              : _BodyOutcome.text(body! as String),
+              : _BodyOutcome.text(body! as String, raw!),
         );
         return;
       }
@@ -4868,11 +4932,11 @@ class LocalIntakeServer {
             }
             try {
               // المسار الثنائي: البايتات كما هي بلا أي فك نص — ملف صورة
-              // أو PDF يحمل بايتات لا يمسّها مفكك
-              settle(
-                null,
-                binary ? builder.takeBytes() : utf8.decode(builder.takeBytes()),
-              );
+              // أو PDF يحمل بايتات لا يمسّها مفكك. والمسار النصي يحفظ
+              // البايتات الواردة حرفاً إلى جوار الفك الواحد: توقيع
+              // الاقتران يحكَم على تجزئة الوارد لا على إعادة ترميز النص
+              final raw = builder.takeBytes();
+              settle(null, binary ? raw : utf8.decode(raw));
             } on FormatException catch (e) {
               settle(e);
             }
