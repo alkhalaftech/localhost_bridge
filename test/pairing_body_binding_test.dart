@@ -18,20 +18,23 @@ const _origin = 'https://portal.example';
 String _bodySha(String body) => hexEncode(sha256(utf8.encode(body)));
 
 // يُقترن أصلاً مؤهلاً ويعيد الثنائية الصادرة — الحصة المدرجة خيار
-// لأن شاهد الأثر يحتاج حصة حقيقية تُعدّ ما استُهلك منها فعلاً
+// لأن شاهد الأثر يحتاج حصة حقيقية تُعدّ ما استُهلك منها فعلاً،
+// والساعة المحقونة خيار لشاهد دوران نافذة الحصة
 Future<(IntakeProtection, String, String)> _paired({
   int listedQuota = 0,
+  int Function()? nowMs,
 }) async {
-  final protection = IntakeProtection(telemetry: const SilentTelemetry())
-    ..update(
-      policy: OriginPolicy(
-        allowed: [_origin],
-        requireOriginWithToken: true,
-        listedPerOriginPerMinute: listedQuota,
-      ),
-      token: _t64,
-    )
-    ..enablePairing(onPairingRequest: (request) => true);
+  final protection =
+      IntakeProtection(telemetry: const SilentTelemetry(), nowMs: nowMs)
+        ..update(
+          policy: OriginPolicy(
+            allowed: [_origin],
+            requireOriginWithToken: true,
+            listedPerOriginPerMinute: listedQuota,
+          ),
+          token: _t64,
+        )
+        ..enablePairing(onPairingRequest: (request) => true);
   final offer = protection.startPairing();
   final out = await protection.pair(origin: _origin, code: offer.code);
   if (out.rejection != null || out.token == null || out.pairingId == null) {
@@ -600,4 +603,86 @@ void main() {
       expect(a.provesBody(utf8.encode('["CMD"]')), isFalse);
     },
   );
+
+  test('a channel command refused by the origin quota reads '
+      'origin_rate_limited as a frame and the channel stays open', () async {
+    // الحصة المدرجة بميزانية ثلاثة: المصافحة تسوي مقعدها والاعتماد
+    // مقعده وكل أمر مقعده كأوامر HTTP — النفاد يُرد إطاراً والقناة
+    // تبقى، ودوران النافذة بالساعة المحقونة يجيب الصالح بعدها فيثبت
+    // أن القناة كانت حية طوال الرفض
+    final clockMs = <int>[DateTime.now().millisecondsSinceEpoch];
+    final (pr, token, pairingId) = await _paired(
+      listedQuota: 3,
+      nowMs: () => clockMs[0],
+    );
+    final srv = LocalIntakeServer(
+      telemetry: const SilentTelemetry(),
+      protection: pr,
+      nowMs: () => clockMs[0],
+      onCommand: (_) async => const CommandOutcome(ok: true),
+      config: const BridgeConfig(wsPath: '/ws'),
+    );
+    final port = await srv.start(preferredPort: 0);
+    addTearDown(srv.stop);
+    final (ws, queue) = await _openPairedChannel(port, token, pairingId);
+    addTearDown(ws.close);
+    // الأمر الأول يختم الميزانية كلها ويجيب
+    ws.add(
+      jsonEncode({
+        'pairing': _sign(
+          token: token,
+          pairingId: pairingId,
+          method: 'WS',
+          path: '/ws',
+          correlationId: 'bind-quota-1',
+          body: '["CMD"]',
+        ),
+        'correlationId': 'bind-quota-1',
+        'body': '["CMD"]',
+      }),
+    );
+    final first = await _nextReply(queue);
+    expect(first, contains('"ok":true'));
+    // الثاني فوق الميزانية: إطار الرفض القائم والقناة باقية
+    ws.add(
+      jsonEncode({
+        'pairing': _sign(
+          token: token,
+          pairingId: pairingId,
+          method: 'WS',
+          path: '/ws',
+          correlationId: 'bind-quota-2',
+          body: '["CMD"]',
+        ),
+        'correlationId': 'bind-quota-2',
+        'body': '["CMD"]',
+      }),
+    );
+    final refused = await _nextReply(queue);
+    expect(refused, contains('"error":"origin_rate_limited"'));
+    // ودوران النافذة: الصالح الثالث يجيب على القناة نفسها — حيّة طوال
+    clockMs[0] += 61_000;
+    ws.add(
+      jsonEncode({
+        'pairing': _sign(
+          token: token,
+          pairingId: pairingId,
+          method: 'WS',
+          path: '/ws',
+          correlationId: 'bind-quota-3',
+          body: '["CMD"]',
+        ),
+        'correlationId': 'bind-quota-3',
+        'body': '["CMD"]',
+      }),
+    );
+    final afterWindow = await _nextReply(queue);
+    expect(
+      afterWindow,
+      contains('"ok":true'),
+      reason:
+          'the frame rejection left the channel alive - the drained '
+          'window admits the next honest command on the same channel',
+    );
+  });
 }
