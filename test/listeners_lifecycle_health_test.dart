@@ -153,17 +153,16 @@ Future<(int status, Map<String, Object?> json)> unixCommand(
 
 bool get _isPosix => Platform.isLinux || Platform.isMacOS;
 
-/// A unique socket path inside a fresh temp directory; the caller owns the
-/// cleanup through the returned directory. The path is a file inside the
-/// directory - the socket path is never the directory itself.
-Future<(String, Directory)> _unixPaths() async {
+/// A fresh owner-only temp directory to hand as the unix socket parent;
+/// the caller owns the cleanup. The socket path itself is chosen by the
+/// package - it creates its own private directory inside this parent and
+/// the live path reads from the server's unixSocketPath getter.
+Future<Directory> _unixParentDir() async {
   final dir = await Directory.systemTemp.createTemp('lb-j18-sock-');
-  // عقد النشر الحقيقي: المجلد الحامل للمقبس للمالك وحده — والخدمة ترفض
-  // غير ذلك صاخباً باسم المجلد (شاهد المجلد المتساهل أدناه)، فالخدمة
-  // هنا تهيئ مجلدها بالعقد نفسه. المجلد المؤقت قد يولد 0755 لا 0700
-  // باختلاف المنصة فيجب التضييق الصريح
+  // عقد التمهيد: الأب الممرر للحزمة للمالك وحده — والمجلد المؤقت قد يولد
+  // 0755 لا 0700 باختلاف المنصة فيجب التضييق الصريح قبل تمريره
   await Process.run('/bin/chmod', <String>['700', dir.path]);
-  return ('${dir.path}/bridge.sock', dir);
+  return dir;
 }
 
 void main() {
@@ -253,19 +252,34 @@ void main() {
     if (!_isPosix) {
       return; // unix sockets are a Linux/macOS fact; the live witness runs there
     }
-    final (sockPath, dir) = await _unixPaths();
+    final dir = await _unixParentDir();
     addTearDown(() async {
       try {
         await dir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort: the socket file is the package's job
+        // cleanup best-effort: the socket tree is the package's job
       }
     });
     final r = await rig(
       policy: const OriginPolicy(requireFetchMetadata: false),
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: dir.path),
     );
     addTearDown(r.srv.stop);
+    // المسار الفعلي أثناء الاستماع من الـgetter المنشور: المقبس في مجلد
+    // أنشأه الجسر داخل الأب لا في الأب نفسه
+    final sockPath = r.srv.unixSocketPath!;
+    expect(
+      File(sockPath).parent.parent.path,
+      dir.path,
+      reason:
+          'the socket lives in a private directory the package created '
+          'directly inside the given parent',
+    );
+    expect(
+      File(sockPath).parent.path,
+      isNot(dir.path),
+      reason: 'the socket file is never placed in the parent itself',
+    );
     final (status, json) = await unixCommand(sockPath, token: _t64);
     expect(status, 200, reason: 'the unix listener serves the standing wire');
     expect(json['ok'], isTrue);
@@ -280,66 +294,46 @@ void main() {
           'group and other carry no permission bits - the file '
           'permission is the boundary',
     );
-    // إعادة الربط على المسار نفسه بعد stop (الملف رُفع عند الإيقاف)
+    // الإيقاف يرفع المقبس والمجلد الخاص معاً فلا أثر داخل الأب
     await r.srv.stop();
+    expect(
+      r.srv.unixSocketPath,
+      isNull,
+      reason: 'the live path reads null once listening ends',
+    );
     final gone = File(sockPath).statSync().type;
     expect(
       gone,
       FileSystemEntityType.notFound,
       reason: 'the socket file the package created is removed at stop',
     );
+    expect(
+      dir.listSync(),
+      isEmpty,
+      reason:
+          'the private directory the package created is lifted with the '
+          'socket - only package-made entries ever existed here',
+    );
+    // إعادة الربط بعد stop: مجلد ومقبس جديدان تولّدهما البدء الجديد
     final rebound = await r.srv.start(preferredPort: 0);
     expect(rebound, greaterThan(0));
-    final (status2, json2) = await unixCommand(sockPath, token: _t64);
+    final sockPath2 = r.srv.unixSocketPath!;
+    expect(
+      sockPath2,
+      isNot(sockPath),
+      reason: 'each start creates its own fresh directory',
+    );
+    final (status2, json2) = await unixCommand(sockPath2, token: _t64);
     expect(status2, 200);
     expect(json2['ok'], isTrue);
   });
 
-  test('an occupied unix-socket path refuses the whole start and leaves '
-      'nothing bound', () async {
+  test('a writable parent without the sticky bit fails the start closed '
+      'naming the folder, and the tightened directory serves', () async {
     if (!_isPosix) {
       return; // unix sockets are a Linux/macOS fact; the live witness runs there
     }
-    final (sockPath, dir) = await _unixPaths();
-    addTearDown(() async {
-      try {
-        await dir.delete(recursive: true);
-      } on Object {
-        // cleanup best-effort: the occupied file is the test's fixture
-      }
-    });
-    // ملف عادي يحتل المسار: الربط يفشل والبدء كله يفشل صاخباً
-    File(sockPath).writeAsStringSync('occupied');
-    final r = Rig();
-    r.protection = IntakeProtection(telemetry: const SilentTelemetry())
-      ..update(token: _t64);
-    r.srv = LocalIntakeServer(
-      onCommand: (_) async => const CommandOutcome(ok: true),
-      telemetry: const SilentTelemetry(),
-      correlationIdGenerator: () => 'j18-2',
-      protection: r.protection,
-      config: BridgeConfig(unixSocketPath: sockPath),
-    );
-    await expectLater(
-      r.srv.start(preferredPort: 0),
-      throwsA(isA<IntakeBindException>()),
-    );
-    expect(
-      r.srv.isListening,
-      isFalse,
-      reason:
-          'a failed start leaves no '
-          'half-bound listener - the IPv4 side closed with the unix failure',
-    );
-    expect(r.srv.port, 0);
-  });
-
-  test('a permissive parent directory fails the start closed naming the '
-      'folder, and the tightened directory serves', () async {
-    if (!_isPosix) {
-      return; // unix sockets are a Linux/macOS fact; the live witness runs there
-    }
-    final (sockPath, dir) = await _unixPaths();
+    final dir = await _unixParentDir();
     addTearDown(() async {
       try {
         await dir.delete(recursive: true);
@@ -347,11 +341,14 @@ void main() {
         // cleanup best-effort
       }
     });
-    // المجلد متساهل (للمجموعة والآخرين ركن): البدء كله يفشل فشلاً
-    // مغلقاً والرسالة تسمي المجلد نفسه — لا مقبس يولد أصلاً في مكان
-    // يعبره غير المالك، فنافذة الولادة قبل تضييق الملف سدّت
-    await Process.run('/bin/chmod', <String>['755', dir.path]);
-    expect(dir.statSync().mode & 0x3F, isNot(0));
+    // الأب القابل للكتابة من غير المالك وبلا بت الالتصاق: البدء كله
+    // يفشل فشلاً مغلقاً والرسالة تسمي المجلد والسبب — لا مجلد خاص يولد
+    // أصلاً في مكان يمكن لغير المالك أن يعبث بمحتوياته
+    await Process.run('/bin/chmod', <String>['777', dir.path]);
+    // ضبط التمهيد بقناعي البوابة نفسيهما: قابل للكتابة لغير المالك
+    // (0x12 = 0022 بصيغة posix) وبلا التصاق (0x200 = 01000، S_ISVTX)
+    expect(dir.statSync().mode & 0x12, isNot(0));
+    expect(dir.statSync().mode & 0x200, 0);
     final refused = Rig();
     refused.protection = IntakeProtection(telemetry: const SilentTelemetry())
       ..update(token: _t64);
@@ -360,7 +357,7 @@ void main() {
       telemetry: const SilentTelemetry(),
       correlationIdGenerator: () => 'fr4-permissive',
       protection: refused.protection,
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: dir.path),
     );
     await expectLater(
       refused.srv.start(preferredPort: 0),
@@ -375,16 +372,20 @@ void main() {
     expect(
       refused.srv.isListening,
       isFalse,
-      reason: 'the permissive parent closes the whole start',
+      reason: 'the writable unsticky parent closes the whole start',
     );
     expect(
-      File(sockPath).statSync().type,
-      FileSystemEntityType.notFound,
-      reason: 'the refusal precedes the bind - no socket file exists',
+      dir.listSync(),
+      isEmpty,
+      reason:
+          'the refusal precedes the bind - the private socket directory '
+          'is never created',
     );
 
-    // المجلد نفسه مضيَّقاً إلى المالك وحده: البدء يعمل ويخدم
+    // الحالة المضادة بالشكل نفسه: الأب نفسه مضيَّقاً إلى المالك وحده
+    // فيعبر البوابة والبدء يعمل ويخدم
     await Process.run('/bin/chmod', <String>['700', dir.path]);
+    expect(dir.statSync().mode & 0x12, 0);
     final serving = Rig();
     serving.protection = IntakeProtection(telemetry: const SilentTelemetry())
       ..update(token: _t64);
@@ -393,13 +394,20 @@ void main() {
       telemetry: const SilentTelemetry(),
       correlationIdGenerator: () => 'fr4-tightened',
       protection: serving.protection,
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: dir.path),
     );
     addTearDown(serving.srv.stop);
     final port = await serving.srv.start(preferredPort: 0);
     expect(port, greaterThan(0), reason: 'the owner-only parent serves');
-    final (status, json) = await unixCommand(sockPath, token: _t64);
-    expect(status, 200, reason: 'the tightened path serves the standing wire');
+    final (status, json) = await unixCommand(
+      serving.srv.unixSocketPath!,
+      token: _t64,
+    );
+    expect(
+      status,
+      200,
+      reason: 'the tightened parent serves the standing wire',
+    );
     expect(json['ok'], isTrue);
   });
 
@@ -440,9 +448,9 @@ void main() {
       );
       return;
     }
-    // تمهيد المقبس في مجلد ضيق سلفاً: الفحص الأب يقرأ الصلاحيات لا هوية
-    // المالك، ومجلد المنزل في هذه البيئة ولد owner-only فيعبر الحاجز
-    // الأول ويبلغ الحاجز الثاني حيث الأداة الغائبة هي الحكم
+    // تمهيد أب المقبس في مجلد ضيق سلفاً: بوابة الأب تقرأ الصلاحيات لا
+    // هوية المالك، ومجلد المنزل في هذه البيئة ولد owner-only فيعبر
+    // البوابة ويبلغ حاجزا التضييق حيث الأداة الغائبة هي الحكم
     Directory? parent;
     final homePath = Platform.environment['HOME'];
     if (homePath != null) {
@@ -464,13 +472,22 @@ void main() {
       );
       return;
     }
-    final sockPath =
-        '${parent.path}/lb-chmod-missing-${DateTime.now().microsecondsSinceEpoch}.sock';
+    // جرد ما قبله من مجلات الحزمة في الأب المشترك: بعد الفشل يُحصد
+    // الجديد منه فقط — نظافة بيئة مشتركة شأن الشاهد
+    final before = parent
+        .listSync()
+        .where((e) => e.path.contains('localhost_bridge-'))
+        .toSet();
     addTearDown(() async {
-      try {
-        await File(sockPath).delete();
-      } on Object {
-        // cleanup best-effort
+      for (final entry in parent!.listSync()) {
+        if (entry.path.contains('localhost_bridge-') &&
+            !before.contains(entry)) {
+          try {
+            await entry.delete(recursive: true);
+          } on Object {
+            // cleanup best-effort
+          }
+        }
       }
     });
     final srv = LocalIntakeServer(
@@ -479,7 +496,7 @@ void main() {
       correlationIdGenerator: () => 'chmod-missing',
       protection: IntakeProtection(telemetry: const SilentTelemetry())
         ..update(token: _t64),
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: parent.path),
     );
     await expectLater(
       srv.start(preferredPort: 0),
@@ -498,8 +515,8 @@ void main() {
     );
   });
 
-  test('a chmod-guard failure lifts the socket file it just created - '
-      'the next start on the same path binds clean', () async {
+  test('a chmod-guard failure lifts the private directory it just created '
+      '- nothing is left behind', () async {
     if (!_isPosix) {
       return; // unix sockets are a Linux/macOS fact; the live witness runs there
     }
@@ -533,7 +550,7 @@ void main() {
       );
       return;
     }
-    // تمهيد المقبس في مجلد ضيق سلفاً: بوابة المجلد تمرّ فيبقى فشل
+    // تمهيد أب المقبس في مجلد ضيق سلفاً: بوابة الأب تمرّ فيبقى فشل
     // الأداة الغائبة هو الحكم حيث المقبس وُلد فعلاً ثم رُفض حارسه
     Directory? parent;
     final homePath = Platform.environment['HOME'];
@@ -556,13 +573,22 @@ void main() {
       );
       return;
     }
-    final sockPath =
-        '${parent.path}/lb-guard-left-${DateTime.now().microsecondsSinceEpoch}.sock';
+    // جرد ما قبله من مجلات الحزمة في الأب المشترك: يُحصد الجديد منه
+    // فقط — نظافة بيئة مشتركة شأن الشاهد
+    final before = parent
+        .listSync()
+        .where((e) => e.path.contains('localhost_bridge-'))
+        .toSet();
     addTearDown(() async {
-      try {
-        await File(sockPath).delete();
-      } on Object {
-        // cleanup best-effort
+      for (final entry in parent!.listSync()) {
+        if (entry.path.contains('localhost_bridge-') &&
+            !before.contains(entry)) {
+          try {
+            await entry.delete(recursive: true);
+          } on Object {
+            // cleanup best-effort
+          }
+        }
       }
     });
     final srv = LocalIntakeServer(
@@ -571,7 +597,7 @@ void main() {
       correlationIdGenerator: () => 'guard-leftover',
       protection: IntakeProtection(telemetry: const SilentTelemetry())
         ..update(token: _t64),
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: parent.path),
     );
     await expectLater(
       srv.start(preferredPort: 0),
@@ -589,12 +615,15 @@ void main() {
       reason: 'the unguardable socket never serves',
     );
     expect(
-      File(sockPath).statSync().type,
-      FileSystemEntityType.notFound,
+      parent
+          .listSync()
+          .where((e) => e.path.contains('localhost_bridge-'))
+          .where((e) => !before.contains(e)),
+      isEmpty,
       reason:
-          'the failed bind lifts the socket file it just created - a '
-          'leftover socket would hold the path and fail every later '
-          'start on it',
+          'the failed bind lifts the private directory it just created - '
+          'a leftover tree would hold the parent hostage and grow with '
+          'every failed start',
     );
   });
 
@@ -603,7 +632,7 @@ void main() {
     if (!_isPosix) {
       return; // unix sockets are a Linux/macOS fact; the live witness runs there
     }
-    final (sockPath, dir) = await _unixPaths();
+    final dir = await _unixParentDir();
     addTearDown(() async {
       try {
         await dir.delete(recursive: true);
@@ -611,8 +640,10 @@ void main() {
         // cleanup best-effort
       }
     });
-    await Process.run('/bin/chmod', <String>['755', dir.path]);
-    expect(dir.statSync().mode & 0x3F, isNot(0));
+    await Process.run('/bin/chmod', <String>['777', dir.path]);
+    // ضبط التمهيد بقناعي البوابة نفسهما: كتابة لغير المالك بلا التصاق
+    expect(dir.statSync().mode & 0x12, isNot(0));
+    expect(dir.statSync().mode & 0x200, 0);
     final refused = Rig();
     refused.protection = IntakeProtection(telemetry: const SilentTelemetry())
       ..update(token: _t64);
@@ -621,7 +652,7 @@ void main() {
       telemetry: const SilentTelemetry(),
       correlationIdGenerator: () => 'parent-early',
       protection: refused.protection,
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: dir.path),
     );
     await expectLater(
       refused.srv.start(preferredPort: 0, fallbacks: const [0, 0]),
@@ -643,9 +674,11 @@ void main() {
       reason: 'the permissive parent closes the whole start',
     );
     expect(
-      File(sockPath).statSync().type,
-      FileSystemEntityType.notFound,
-      reason: 'the refusal precedes any bind - no socket file exists',
+      dir.listSync(),
+      isEmpty,
+      reason:
+          'the refusal precedes any bind - the private socket directory '
+          'is never created',
     );
   });
 
@@ -949,8 +982,8 @@ void main() {
     },
   );
 
-  test('a unix socket path is a Linux/macOS option - Windows refuses it at '
-      'construction', () {
+  test('a unix socket parent directory is a Linux/macOS option - Windows '
+      'refuses it at construction', () {
     if (!Platform.isWindows) {
       return; // the refusal is the Windows fact; the witness runs there
     }
@@ -959,7 +992,7 @@ void main() {
         onCommand: (_) async => const CommandOutcome(ok: true),
         telemetry: const SilentTelemetry(),
         correlationIdGenerator: () => 'j18-6',
-        config: const BridgeConfig(unixSocketPath: '/tmp/bridge.sock'),
+        config: const BridgeConfig(unixSocketDir: '/tmp/localhost_bridge'),
       ),
       throwsArgumentError,
     );
@@ -969,7 +1002,7 @@ void main() {
         onCommand: (_) async => const CommandOutcome(ok: true),
         telemetry: const SilentTelemetry(),
         correlationIdGenerator: () => 'j18-7',
-        config: const BridgeConfig(unixSocketPath: ''),
+        config: const BridgeConfig(unixSocketDir: ''),
       ),
       throwsArgumentError,
     );

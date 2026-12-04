@@ -240,22 +240,40 @@ void main() {
       );
       return;
     }
-    // حقن فشل الحارس بلا مس الأداة: مقبس اليونكس يولد ملفاً عند مساره
-    // لحظة ربطه — المرقاب يلمح الولادة ويزرع مكانه ملفاً عادياً فيقرأ
+    // حقن فشل الحارس بلا مس الأداة: مجلد المقبس الخاص يولد داخل مجلد
+    // الشاهد (بسابقة localhost_bridge-) ثم يولد المقبس ملفاً لحظة ربطه —
+    // المرقاب يلمح المجلد ثم الولادة ويزرع مكانها ملفاً عادياً فيقرأ
     // الحارس نمطاً غير مقبس فيرجع false ويمشي مسار الفشل حتماً. والحالة
     // الفائتة الوحيدة (حسم الحارس قبل الزرع) تجعل البدء ينجح فيفشل
-    // الشاهد صاخباً لا يمرّ صامتاً
-    Future<bool> plantRegularFileOverSocket(String path, Duration limit) async {
+    // الشاهد صاخباً لا يمرّ صامتاً. والملف المزروع داخل مجلد الحزمة
+    // الخاص فيُرفع مع المجلد عند فشل الربط — نظافته شأن الحزمة
+    Future<bool> plantRegularFileOverSocket(
+      Directory parent,
+      Duration limit,
+    ) async {
       final sw = Stopwatch()..start();
+      Directory? socketDir;
       while (sw.elapsed < limit) {
-        if (File(path).existsSync()) {
-          try {
-            File(path).deleteSync();
-          } on Object {
-            // سباق وصيل: من زرع قبلي فزرعه هو الأصل
+        if (socketDir == null) {
+          for (final entry in parent.listSync()) {
+            if (entry.statSync().type == FileSystemEntityType.directory &&
+                entry.path.contains('localhost_bridge-')) {
+              socketDir = entry as Directory;
+              break;
+            }
           }
-          File(path).writeAsStringSync('not a socket');
-          return true;
+        }
+        if (socketDir != null) {
+          final sockPath = '${socketDir.path}/bridge.sock';
+          if (File(sockPath).existsSync()) {
+            try {
+              File(sockPath).deleteSync();
+            } on Object {
+              // سباق وصيل: من زرع قبلي فزرعه هو الأصل
+            }
+            File(sockPath).writeAsStringSync('not a socket');
+            return true;
+          }
         }
         await Future<void>.delayed(const Duration(milliseconds: 1));
       }
@@ -279,16 +297,15 @@ void main() {
     // ثلاثون بدءاً فاشلاً: كل فشل نظيف يغلق ما فتحه (نمو صفر)، وفشل
     // يترك تلقمته مفتوحة يسرب واصفاً واحداً لكل محاولة فيبلغ الثلاثين
     for (var attempt = 0; attempt < 30; attempt++) {
-      final sockPath = '${dir.path}/bridge-$attempt.sock';
       final srv = LocalIntakeServer(
         telemetry: const SilentTelemetry(),
         correlationIdGenerator: _cid,
         onCommand: (_) async => const CommandOutcome(ok: true),
         protection: protection,
-        config: BridgeConfig(unixSocketPath: sockPath),
+        config: BridgeConfig(unixSocketDir: dir.path),
       );
       final planted = plantRegularFileOverSocket(
-        sockPath,
+        dir,
         const Duration(seconds: 5),
       );
       await expectLater(
@@ -309,13 +326,16 @@ void main() {
             'here means the plant lost its race and the witness must '
             'fail loudly, never pass silently',
       );
-      // الملف المزروع عادي والحزمة ترفع مقبس اليونكس حصراً فلا تمسه —
-      // نظافته شأن الشاهد
-      try {
-        File(sockPath).deleteSync();
-      } on Object {
-        // cleanup best-effort
-      }
+      // الملف المزروع داخل مجلد الحزمة الخاص فيرفعه الرفعُ الشجري
+      // مع فشل الربط فلا تنظيف يدوي هنا — والأب يبقى خالياً
+      expect(
+        dir.listSync().where((e) => e.path.contains('localhost_bridge-')),
+        isEmpty,
+        reason:
+            'attempt $attempt: the failed bind lifts the private '
+            'directory with everything in it, so the next attempt '
+            'starts from a clean parent',
+      );
     }
     final after = _openDescriptors()!;
     expect(
@@ -335,22 +355,25 @@ void main() {
     if (!Platform.isLinux) {
       markTestSkipped(
         'unix domain sockets are not part of dart:io on Windows - the '
-        'orphan-path witness runs on Linux, where the path is driven '
-        'deterministically by a stale regular file left on the unix '
-        'socket path: the ipv4 port binds, the unix bind throws, and '
-        'the orphan cleanup closes what it opened - no tool masking '
+        'orphan-path witness runs on Linux, where the failure is driven '
+        'deterministically by a parent directory this process cannot '
+        'create a directory in (mode 0500): the ipv4 port binds, the '
+        'unix socket directory creation throws after it, and the orphan '
+        'cleanup closes what it opened - no tool masking and no race '
         'needed',
       );
       return;
     }
-    // المنفذ القديم: مربوط ثم حر — البدء عليه ينجح ربطه ثم يفشل ربط
-    // اليونكس على الملف الساكن المزروع فيمسك مسار اليتامى حتماً بلا
-    // سباق ولا تمويه أداة
+    // المنفذ القديم: مربوط ثم حر — البدء عليه ينجح ربطه ثم يفشل توليد
+    // مجلد المقبس الخاص داخل أب لا يكتب فيه المالك (0500) فيمسك مسار
+    // اليتيم حتماً بلا سباق ولا تمويه أداة. والبوابة الأب تمرّ حتماً
+    // (0500 بلا بت كتابة لغير المالك وبلا التصاق) فالفشل في التوليد
+    // بعدها هو الحكم
     final squatter = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final oldPort = squatter.port;
     await squatter.close();
     await Future<void>.delayed(const Duration(milliseconds: 200));
-    final dir = await _ownerOnlyTempDir('lb-fp-orphan-');
+    final dir = await Directory.systemTemp.createTemp('lb-fp-orphan-');
     addTearDown(() async {
       try {
         await dir.delete(recursive: true);
@@ -358,8 +381,19 @@ void main() {
         // cleanup best-effort
       }
     });
-    final sockPath = '${dir.path}/bridge.sock';
-    File(sockPath).writeAsStringSync('stale file');
+    await Process.run('/bin/chmod', <String>['500', dir.path]);
+    // ضبط التمهيد بقناعي البوابة نفسهما: مجلد موجود، بلا كتابة لغير
+    // المالك (0x12 = 0022 بصيغة posix) وبلا التصاق (0x200 = 01000)
+    final staged = dir.statSync();
+    expect(staged.type, FileSystemEntityType.directory);
+    expect(
+      staged.mode & 0x12,
+      0,
+      reason:
+          'no group or other write bits - the parent gate passes and '
+          'the directory-creation failure after it is the judge',
+    );
+    expect(staged.mode & 0x200, 0);
     final protection = IntakeProtection(telemetry: const SilentTelemetry())
       ..update(
         policy: const OriginPolicy(allowed: [_listed]),
@@ -370,15 +404,15 @@ void main() {
       correlationIdGenerator: _cid,
       onCommand: (_) async => const CommandOutcome(ok: true),
       protection: protection,
-      config: BridgeConfig(unixSocketPath: sockPath),
+      config: BridgeConfig(unixSocketDir: dir.path),
     );
     await expectLater(
       srv.start(preferredPort: oldPort, fallbacks: const <int>[]),
       throwsA(isA<IntakeBindException>()),
       reason:
-          'the unix bind over the stale file throws after the ipv4 '
-          'port bound - the generation fails closed and walks the '
-          'orphan path',
+          'the unix socket directory creation inside the unwritable '
+          'parent throws after the ipv4 port bound - the generation '
+          'fails closed and walks the orphan path',
     );
     expect(
       srv.port,
@@ -394,7 +428,5 @@ void main() {
       oldPort,
     );
     await fresh.close();
-    // الملف الساكن عادي والحزمة ترفع مقبس اليونكس حصراً فلا تمسه —
-    // نظافته شأن الشاهد (تهدم مع مجلده في addTearDown)
   }, timeout: const Timeout(Duration(seconds: 45)));
 }

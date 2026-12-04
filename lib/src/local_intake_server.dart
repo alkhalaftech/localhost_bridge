@@ -16,6 +16,17 @@ import 'header_watchdog_feed.dart';
 import 'tls_handshake_feed.dart';
 import 'trusted_command.dart';
 
+/// The S_ISVTX sticky bit - posix octal 01000, written as the hex literal
+/// `0x200` because dart:io exposes [FileStat.mode] as a posix `st_mode`
+/// integer and Dart has no octal literal form. This is not one of the
+/// permission bits: on a parent directory shared between users it lets
+/// everyone create entries while only an entry's owner (or the
+/// directory's owner) may delete or rename it, so a parent writable by
+/// group or other is a safe home for the bridge's private socket
+/// directory exactly when this bit is set - the `/tmp` shape (mode
+/// 1777). Never confuse it with `0x80`, the owner-write permission bit.
+const int _stickyBit = 0x200;
+
 /// Body over the byte cap - an internal exception that tells the 413 reject
 /// apart from other read errors, so the intake replies with the honest code, never a silent truncation.
 class _BodyTooLargeException implements Exception {
@@ -605,10 +616,10 @@ class LocalIntakeServer {
     // نقل TLS ومقبس يونكس معاً رفضٌ وقت البناء: dart:io لا يملك ربطاً
     // آمناً لمقبس يونكس، ومستمع يبقى عارياً بصمت تحت خيار TLS يوعد
     // الحماية وهو لا يوصلها - فلا تُقبل التوليفة أصلاً
-    if (config.securityContext != null && config.unixSocketPath != null) {
+    if (config.securityContext != null && config.unixSocketDir != null) {
       throw ArgumentError.value(
-        config.unixSocketPath,
-        'config.unixSocketPath',
+        config.unixSocketDir,
+        'config.unixSocketDir',
         'carries no TLS in dart:io - it cannot be combined with '
             'config.securityContext, which would leave one listener '
             'silently plain under a TLS option; pass one or the other',
@@ -726,20 +737,20 @@ class LocalIntakeServer {
     // مقبس يونكس: خيار لينكس وماك حصرا - على Windows لا مقابس يونكس في
     // dart:io أصلا فالقيمة المسلحة خطأ إعداد يُرمى عند البناء، والمسار
     // الفارغ (أو بحرف NUL) كذلك في كل المنصات
-    final unixPath = config.unixSocketPath;
-    if (unixPath != null) {
-      if (unixPath.isEmpty || unixPath.contains('\x00')) {
+    final unixSocketDir = config.unixSocketDir;
+    if (unixSocketDir != null) {
+      if (unixSocketDir.isEmpty || unixSocketDir.contains('\x00')) {
         throw ArgumentError.value(
-          unixPath,
-          'config.unixSocketPath',
-          'must be a non-empty filesystem path without a NUL byte '
+          unixSocketDir,
+          'config.unixSocketDir',
+          'must be a non-empty directory path without a NUL byte '
               '(null is the off value)',
         );
       }
       if (Platform.isWindows) {
         throw ArgumentError.value(
-          unixPath,
-          'config.unixSocketPath',
+          unixSocketDir,
+          'config.unixSocketDir',
           'is a Linux/macOS option - unix domain sockets are not part of '
               'dart:io on Windows; leave it at null',
         );
@@ -1051,8 +1062,9 @@ class LocalIntakeServer {
   TlsHandshakeFeed? _feedV6;
 
   /// The optional unix-socket listener - bound only while
-  /// [BridgeConfig.unixSocketPath] is armed and the bind and its
-  /// owner-only permission guard both succeeded.
+  /// [BridgeConfig.unixSocketDir] is armed and the private socket
+  /// directory, the bind, and the socket's owner-only permission guard
+  /// all succeeded.
   HttpServer? _serverUnix;
 
   // تلقيمات القبول العادي للأبواب الثلاثة (الحلقي، والـ::1 الاختياري،
@@ -1068,6 +1080,13 @@ class LocalIntakeServer {
   /// the only path a stop may unlink, and only while it still names a
   /// unix domain socket.
   String? _unixSocketPath;
+
+  /// The filesystem path of the private socket directory this instance
+  /// created inside [BridgeConfig.unixSocketDir] - the only directory a
+  /// stop or a failed bind may remove, and never the host directory
+  /// itself. Null while no directory is held: before the first
+  /// successful directory creation and after it was lifted.
+  String? _unixSocketDirPath;
 
   /// The port a [pause] remembered for its [resume] - null when the server
   /// is not paused. A successful resume or a fresh [start] clears it; a
@@ -1124,6 +1143,14 @@ class LocalIntakeServer {
   /// failing start, during a drain, and after a mid-start failure whose
   /// orphan was closed. [port] is 0 whenever this is false.
   bool get isListening => _server != null;
+
+  /// The filesystem path of the live unix socket while the server is
+  /// listening - `<a private directory this instance created inside
+  /// [BridgeConfig.unixSocketDir]>/bridge.sock`. Null before the first
+  /// successful bind, while paused, and after stop: the socket and the
+  /// directory this instance created are both lifted when listening
+  /// ends, so a stale path is never handed out.
+  String? get unixSocketPath => _unixSocketPath;
 
   /// The read-only counter snapshot: seats in use, working orphans across
   /// generations, the TLS feed's in-flight handshakes with its cut and
@@ -1736,9 +1763,9 @@ class LocalIntakeServer {
       // يعتمد على المنفذ فيجيب البدء فوراً برسالة تسمي المجلد — لا
       // عائقُ منفذٍ يحرق المرشحين مرشحاً مرشحاً ولا خلاصة «فشل ربط كل
       // المنافذ» تخفي حقيقة المجلد
-      final unixPath = config.unixSocketPath;
-      if (unixPath != null) {
-        _refusePermissiveUnixParent(unixPath);
+      final unixSocketDir = config.unixSocketDir;
+      if (unixSocketDir != null) {
+        _refusePermissiveUnixParent(unixSocketDir);
       }
       final candidates = [preferredPort, ...fallbacks];
       Object? lastError;
@@ -1842,6 +1869,9 @@ class LocalIntakeServer {
               await orphanUnix.close(force: true);
             }
             await orphanPlainFeedUnix?.close();
+            // ومجلد المقبس الخاص الذي وُلد لهذا الجيل يُرفع مع فشله:
+            // جيل فاشل لا يترك أثراً يعرقل البدء التالي
+            await _removeUnixSocketDirectory();
           }
           _tel.warn(
             'port $candidate unavailable (${e.runtimeType}), '
@@ -1915,43 +1945,92 @@ class LocalIntakeServer {
         );
       }
     }
-    final unixPath = config.unixSocketPath;
-    if (unixPath != null) {
-      // نقل الأبواب العادية نفسه على مقبس يونكس: مستمع خام وتلقيمة مهلة
-      // الترويسات نفسها
-      final doorUnix = await ServerSocket.bind(
-        InternetAddress(unixPath, type: InternetAddressType.unix),
-        0,
-      );
-      final feedUnix = _newPlainFeed(doorUnix);
-      _plainFeedUnix = feedUnix;
-      final unix = HttpServer.listenOn(feedUnix);
-      final guarded = await _enforceUnixOwnerOnly(unixPath);
-      if (!guarded) {
-        await unix.close(force: true);
-        // والمرجع الخام ملك التلقيمة (listenOn لا يغلق الممرَّر له
-        // ب_closeServer=false) فإغلاقها هو الذي يوقف الباب المربوط —
-        // وتركها هنا يسرّب مستمعاً مربوطاً على مسار فشل كان الإغلاق
-        // يبلغه قبل الفرق، والحقل يُصفَّر معه فلا يتيم في الالتقاط
-        _plainFeedUnix = null;
-        await feedUnix.close();
-        // ملف المقبس الذي وُلد هنا يُرفع بالمسار الفعلي لا بحقل الحالة:
-        // الحقل لا يُضبط إلا بعد نجاح الحارس فنداؤه بحقه كان سيترك
-        // الملف يحتل المسار فيعجز كل بدء تالٍ عنه. والعقد الآمن نفسه:
-        // لا يُمس إلا ما كان مقبس مجال يونكس — والرفع الصريح يجعل
-        // نظافة المسار عقداً تملكه الحزمة لا سلوكاً يوفره غيرها صامتاً
-        await _deleteUnixSocketFileAt(unixPath);
-        // الفشل مغلقاً: مقبس بلا حاجز صلاحياته لا يخدم أبداً — البدء
-        // كله يفشل صاخباً بدل نصف مستمع مكشوف، والرسالة تسمّي الأداة
-        // بالمسار الذي يناديها الحارس كي يعرف المضيف أين الدواء
+    final unixSocketDir = config.unixSocketDir;
+    if (unixSocketDir != null) {
+      // مجلد المقبس الخاص يولد داخل المجلد الممرر (سابقة createTemp
+      // باسم localhost_bridge-): اسم فريد لا يصطدم بغيره، وما وُلد هنا
+      // ملك للحزمة وحدها فيُرفع عند كل فشل وإيقاف — ومجلد المضيف نفسه
+      // وما فيه من دخيله لا يُمس
+      Directory socketDir;
+      try {
+        socketDir = await Directory(
+          unixSocketDir,
+        ).createTemp('localhost_bridge-');
+      } catch (e) {
         throw IntakeBindException(
-          'failed to guard the unix socket "$unixPath" with owner-only '
-          'permissions - /bin/chmod is missing or refused, and the '
-          'listener does not serve an unguarded socket',
+          'failed to create the unix socket directory inside '
+          '"$unixSocketDir" (${e.runtimeType}) - the parent must exist '
+          'and allow this process to create a directory in it',
         );
       }
-      _serverUnix = unix;
-      _unixSocketPath = unixPath;
+      _unixSocketDirPath = socketDir.path;
+      // التضييق قبل الربط بنمط حاجز المقبس نفسه: ‏/bin/chmod بمساره
+      // الكامل ثم التحقق بقراءة الصلاحيات الفعلية من المجلد — مجلداً،
+      // وبأذونات 0700 حصراً (0x1FF قناع الأذونات و0x1C0 ثلاثية المالك
+      // بصيغة posix) — قبل أي ربط. والخطوة لازمان لا ترف: توليد
+      // createTemp يفرق بين الإصدارات (0700 على المستقر، 0755 على
+      // أرضية 3.8.0)، فبلا التضييق يكون المجلد على أرضية اللغة مقروءاً
+      // للجميع. وإلا حُذف ما أُنشئ ورُمي بلا ربط
+      final restricted = await _enforceUnixDirectoryOwnerOnly(socketDir.path);
+      if (!restricted) {
+        await _removeUnixSocketDirectory();
+        throw IntakeBindException(
+          'failed to restrict the unix socket directory "${socketDir.path}" '
+          'to owner-only permissions - /bin/chmod is missing or refused, '
+          'and the listener does not serve from a directory it could not '
+          'restrict',
+        );
+      }
+      // الملف باسمه الحرفي داخل المجلد الخاص — العقد المنشور للمضيف
+      final socketPath = '${socketDir.path}/bridge.sock';
+      try {
+        // نقل الأبواب العادية نفسه على مقبس يونكس: مستمع خام وتلقيمة مهلة
+        // الترويسات نفسها
+        final doorUnix = await ServerSocket.bind(
+          InternetAddress(socketPath, type: InternetAddressType.unix),
+          0,
+        );
+        final feedUnix = _newPlainFeed(doorUnix);
+        _plainFeedUnix = feedUnix;
+        final unix = HttpServer.listenOn(feedUnix);
+        final guarded = await _enforceUnixOwnerOnly(socketPath);
+        if (!guarded) {
+          await unix.close(force: true);
+          // والمرجع الخام ملك التلقيمة (listenOn لا يغلق الممرَّر له
+          // ب_closeServer=false) فإغلاقها هو الذي يوقف الباب المربوط —
+          // وتركها هنا يسرّب مستمعاً مربوطاً على مسار فشل كان الإغلاق
+          // يبلغه قبل الفرق، والحقل يُصفَّر معه فلا يتيم في الالتقاط
+          _plainFeedUnix = null;
+          await feedUnix.close();
+          // ملف المقبس الذي وُلد هنا يُرفع بالمسار الفعلي لا بحقل الحالة:
+          // الحقل لا يُضبط إلا بعد نجاح الحارس فنداؤه بحقه كان سيترك
+          // الملف يحتل المسار فيعجز كل بدء تالٍ عنه. والعقد الآمن نفسه:
+          // لا يُمس إلا ما كان مقبس مجال يونكس — والرفع الصريح يجعل
+          // نظافة المسار عقداً تملكه الحزمة لا سلوكاً يوفره غيرها صامتاً
+          await _deleteUnixSocketFileAt(socketPath);
+          // والمجلد الخاص الذي وُلد لهذا الربط يُرفع معه: فشل الربط
+          // لا يترك مجلده معلقاً فيمسك كل بدء تالٍ
+          await _removeUnixSocketDirectory();
+          // الفشل مغلقاً: مقبس بلا حاجز صلاحياته لا يخدم أبداً — البدء
+          // كله يفشل صاخباً بدل نصف مستمع مكشوف، والرسالة تسمي الأداة
+          // بالمسار الذي يناديها الحارس كي يعرف المضيف أين الدواء
+          throw IntakeBindException(
+            'failed to guard the unix socket "$socketPath" with owner-only '
+            'permissions - /bin/chmod is missing or refused, and the '
+            'listener does not serve an unguarded socket',
+          );
+        }
+        _serverUnix = unix;
+        _unixSocketPath = socketPath;
+      } catch (e) {
+        // فشل بين ولادة المجلد ونجاح الربط: ما أنشأته هذه المحاولة
+        // يُرفع كله — المقبس إن وُلد ثم المجلد — ثم يُعاد الرمي كما هو
+        // ليمشي مسار اليتيم في الجيل كما كان. وفي مسار فشل الحارس ما
+        // وُلد رُفع فيه أصلاً فالنداءان هنا مرّان بلا فعل
+        await _removeUnixSocketFile();
+        await _removeUnixSocketDirectory();
+        rethrow;
+      }
     }
     _warnExtraHosts(config.extraHosts);
     // تسليح أصول الصفحة المحلية عند الربط حصراً: المجموعة من
@@ -1994,37 +2073,42 @@ class LocalIntakeServer {
   }
 
   // بوابة مجلد المقبس الأب: حكمٌ لا يعتمد على المنفذ يُصدر مرة واحدة
-  // قبل حلقة مرشحي المنافذ — المجلد المتساهل (للمجموعة أو الآخرين ركن
-  // فيه) يجيب البدء فوراً برسالة تسمي المجلد ومطلوب التضييق؛ والمقبس
-  // يولد بصلاحيات العملية ثم يضاق إلى المالك وحده في اللحظة التالية
-  // فالنافذة بين الولادة والتضييق تسدّ بأن يولد حصراً في مجلد لا
-  // يعبره سوى المالك. والمضبوط يمرّ بلا مسّ
-  void _refusePermissiveUnixParent(String unixPath) {
-    final parentDir = File(unixPath).parent.path;
-    if (_unixDirOwnerOnly(parentDir)) {
-      return;
-    }
-    throw IntakeBindException(
-      'the unix socket parent directory "$parentDir" carries group or '
-      'other permissions - tighten it to owner-only (mode 0700) so '
-      'the socket is unreachable between its creation and its own '
-      'restriction',
-    );
-  }
-
-  // قراءة صلاحيات المجلد الحامل للمقبس قبل الربط: المالك وحده يعبره —
-  // الرجوع false في كل عائق (المجلد غائب، أو ليس مجلداً، أو القراءة
-  // غير مقنعة) فيفشل الربط مغلقاً. نداء واحد قبل كل ربط.
-  bool _unixDirOwnerOnly(String path) {
+  // قبل حلقة مرشحي المنافذ. ليس مجلداً أو غائب: رفضٌ يسمّيه. قابل للكتابة
+  // لغير مالكه (بتّا الكتابة للمجموعة وللآخرين، أي 0022 بصيغة posix) وبلا
+  // بت الالتصاق S_ISVTX: رفضٌ يسمّي المجلد والسبب — فالنافذة بين ولادة
+  // المقبس وتضييقه تسدّ بأن يولد حصراً في مجلد لا يعبره سوى المالك،
+  // ومجلد مشترك شبيه ‎/tmp (1777) يكفي لأن أحداً لا يمحو دخيله فيه سوى
+  // مالكه، بينما الأب بلا كتابة لغير المالك (0700 و0555 وأخوهما) يعبر
+  // بلا مسّ. والرفض عبر مستقبل start لا رمياً متزامناً (عقد اليوم):
+  // الحكم يصدر داخل الجيل غير المتزامن فيوصل به مستقبل البدء
+  void _refusePermissiveUnixParent(String unixSocketDir) {
+    final FileStat stat;
     try {
-      final stat = Directory(path).statSync();
-      if (stat.type != FileSystemEntityType.directory) {
-        return false;
-      }
-      // ‏0x3F = بتات المجموعة والآخرين في صيغة posix الصلاحية
-      return (stat.mode & 0x3F) == 0;
+      stat = Directory(unixSocketDir).statSync();
     } on Object {
-      return false;
+      throw IntakeBindException(
+        'the unix socket parent directory "$unixSocketDir" is missing or '
+        'cannot be read - create it before starting the bridge, as an '
+        'owner-only directory (mode 0700)',
+      );
+    }
+    if (stat.type != FileSystemEntityType.directory) {
+      throw IntakeBindException(
+        'the unix socket parent directory "$unixSocketDir" is not a '
+        'directory - the bridge creates its own private socket directory '
+        'inside the given parent, so the option must name a directory',
+      );
+    }
+    // ‏0x12 = 0022 بصيغة posix: بتّا الكتابة للمجموعة وللآخرين — الأب
+    // القابل للكتابة من غير المالك يُرفض إلا إذا كان عليه بت الالتصاق
+    if ((stat.mode & 0x12) != 0 && (stat.mode & _stickyBit) == 0) {
+      throw IntakeBindException(
+        'the unix socket parent directory "$unixSocketDir" is writable by '
+        'group or other and carries no sticky bit (S_ISVTX) - tighten it '
+        'to owner-only (mode 0700), or give it the sticky bit like /tmp '
+        '(mode 1777), so the socket stays unreachable between its '
+        'creation and its own restriction',
+      );
     }
   }
 
@@ -2046,6 +2130,30 @@ class LocalIntakeServer {
       }
       // ‏0x3F = بتات المجموعة والآخرون - المالك وحده يملك المقبس
       return (stat.mode & 0x3F) == 0;
+    } on Object {
+      return false;
+    }
+  }
+
+  // حاجز مجلد المقبس الخاص: chmod 0700 بمسار الأداة الكامل نفسه ثم
+  // التحقق بقراءة الصلاحيات الفعلية من المجلد - مجلداً وبأذونات 0700
+  // حصراً قبل أي ربط. الرجوع false في كل عائق (الأداة غائبة أو رميت، أو
+  // القراءة غير مقنعة) فيفشل الربط مغلقاً ولا يخدم الجسر من مجلد لم
+  // يستطع تضييقه. نداء واحد عند كل ربط، بالمسار الكامل نفسه لعلة PATH
+  // نفسها
+  Future<bool> _enforceUnixDirectoryOwnerOnly(String path) async {
+    try {
+      final result = await Process.run('/bin/chmod', <String>['700', path]);
+      if (result.exitCode != 0) {
+        return false;
+      }
+      final stat = Directory(path).statSync();
+      if (stat.type != FileSystemEntityType.directory) {
+        return false;
+      }
+      // ‏0x1FF = 0777 بصيغة posix و0x1C0 = 0700 ثلاثيتها: المالك وحده
+      // يملك المجلد بأذوناته كاملة ولا شيء لغيره
+      return (stat.mode & 0x1FF) == 0x1C0;
     } on Object {
       return false;
     }
@@ -2075,6 +2183,30 @@ class LocalIntakeServer {
       }
     } on Object {
       // المسار غائب أو استُبدل: لا حذف ولا فشل إيقاف
+    }
+  }
+
+  // رفع مجلد المقبس الخاص الذي أنشأته هذه الحالة حصراً — المجلد المولود
+  // باسم localhost_bridge- داخل مجلد المضيف: ما أنشأته الحزمة وحدها
+  // يُرفع، ومجلد المضيف نفسه وما فيه من دخيله لا يُمسان. الحذف بعد
+  // المقبس في كل مساره (الإيقاف، وفشل الربط، ومسار اليتيم). وفشل الحذف
+  // تحذير مكتوم لا يكسر الإيقاف: البدء التالي يولّد مجلداً جديداً
+  // باسمه الفريد فلا يصطدم بالباقي أبداً
+  Future<void> _removeUnixSocketDirectory() async {
+    final path = _unixSocketDirPath;
+    if (path == null) {
+      return;
+    }
+    _unixSocketDirPath = null;
+    try {
+      await Directory(path).delete(recursive: true);
+    } on Object {
+      _tel.warn(
+        'the unix socket directory "$path" could not be removed and is '
+        'left on disk - the next start creates a fresh directory and '
+        'never reuses this one',
+        category: BridgeCategory.network,
+      );
     }
   }
 
@@ -2225,9 +2357,14 @@ class LocalIntakeServer {
       await plainFeedUnix?.close();
       if (serverUnix != null) {
         // ملف المقبس الذي أنشأته الحالة هذه يُرفع بعد الإغلاق: بداية
-        // تالية على المسار نفسه تعيد الربط نظيفة بلا ملف عالق
+        // تالية تعيد الربط نظيفة على مجلد ومقبس تولّدها هي
         await _removeUnixSocketFile();
       }
+      // ومجلد المقبس الخاص — الذي أنشأته الحزمة وحدها داخل مجلد
+      // المضيف — يُرفع بعد المقبس: بداية تالية تولّد مجلداً جديداً
+      // فلا تتراكم بقايا، ومجلد المضيف نفسه لا يُمس. وفشل الرفع تحذير
+      // مكتوم لا يكسر الإيقاف أبداً
+      await _removeUnixSocketDirectory();
       // قناة الويب سوكيت الحية: كل مقبس مفتوح — معتمداً يمسك مقعده
       // من المقاعد أو غير معتمد يجلس في خانة الحوض — يُغلق هنا
       // بالتوازي كله، وكل قناة تحت ما تبقى من الموعد الكلي: قناة لا

@@ -47,12 +47,14 @@ class _Scene {
   final bool v6;
 }
 
-/// A unique socket path inside a fresh owner-only temp directory; the
-/// caller owns the cleanup through the returned directory.
-Future<(String, Directory)> _unixPaths() async {
+/// A fresh owner-only temp directory to hand as the unix socket parent;
+/// the caller owns the cleanup. The socket path itself is chosen by the
+/// package - it creates its own private directory inside this parent and
+/// the live path reads from the server's unixSocketPath getter.
+Future<Directory> _unixParentDir() async {
   final dir = await Directory.systemTemp.createTemp('lb-h2-sock-');
   await Process.run('/bin/chmod', <String>['700', dir.path]);
-  return ('${dir.path}/bridge.sock', dir);
+  return dir;
 }
 
 BridgeConfig _config(_Scene scene, {Duration? idleTimeout}) => BridgeConfig(
@@ -831,80 +833,80 @@ void main() {
       // من dart:io على Windows - الشاهد الحي يجري على لينكس وماك حصراً
       test('an incomplete request header is cut at the header deadline and '
           'the cut is quiet', () async {
-        final (sockPath, dir) = await _unixPaths();
+        final dir = await _unixParentDir();
         addTearDown(() async {
           try {
             await dir.delete(recursive: true);
           } on Object {
-            // cleanup best-effort: the socket file is the package's job
+            // cleanup best-effort: the socket tree is the package's job
           }
         });
         final srv = await _start(
-          BridgeConfig(unixSocketPath: sockPath, headerTimeout: _headerTimeout),
+          BridgeConfig(unixSocketDir: dir.path, headerTimeout: _headerTimeout),
         );
         addTearDown(srv.stop);
         await _runUnixWitness(
           _witnessIncompleteHeaderCut,
           srv: srv,
-          sockPath: sockPath,
+          sockPath: srv.unixSocketPath!,
         );
       }, timeout: const Timeout(Duration(seconds: 45)));
 
       test('after a completed request a kept-alive connection stalling its '
           'next header is cut from the first byte of that request', () async {
-        final (sockPath, dir) = await _unixPaths();
+        final dir = await _unixParentDir();
         addTearDown(() async {
           try {
             await dir.delete(recursive: true);
           } on Object {
-            // cleanup best-effort: the socket file is the package's job
+            // cleanup best-effort: the socket tree is the package's job
           }
         });
         final srv = await _start(
-          BridgeConfig(unixSocketPath: sockPath, headerTimeout: _headerTimeout),
+          BridgeConfig(unixSocketDir: dir.path, headerTimeout: _headerTimeout),
         );
         addTearDown(srv.stop);
         await _runUnixWitness(
           _witnessKeptAliveStallCut,
           srv: srv,
-          sockPath: sockPath,
+          sockPath: srv.unixSocketPath!,
         );
       }, timeout: const Timeout(Duration(seconds: 45)));
 
       test('a slow but legitimate request whose headers arrive inside the '
           'deadline is served whole', () async {
-        final (sockPath, dir) = await _unixPaths();
+        final dir = await _unixParentDir();
         addTearDown(() async {
           try {
             await dir.delete(recursive: true);
           } on Object {
-            // cleanup best-effort: the socket file is the package's job
+            // cleanup best-effort: the socket tree is the package's job
           }
         });
         final srv = await _start(
-          BridgeConfig(unixSocketPath: sockPath, headerTimeout: _headerTimeout),
+          BridgeConfig(unixSocketDir: dir.path, headerTimeout: _headerTimeout),
         );
         addTearDown(srv.stop);
         await _runUnixWitness(
           _witnessSlowLegitServed,
           srv: srv,
-          sockPath: sockPath,
+          sockPath: srv.unixSocketPath!,
         );
       }, timeout: const Timeout(Duration(seconds: 45)));
 
       test('an idle kept-alive connection outlives the header deadline and '
           'closes between one idle period and two', () async {
-        final (sockPath, dir) = await _unixPaths();
+        final dir = await _unixParentDir();
         addTearDown(() async {
           try {
             await dir.delete(recursive: true);
           } on Object {
-            // cleanup best-effort: the socket file is the package's job
+            // cleanup best-effort: the socket tree is the package's job
           }
         });
         final srv = await _start(
           BridgeConfig(
-            unixSocketPath: sockPath,
+            unixSocketDir: dir.path,
             headerTimeout: _headerTimeout,
             idleTimeout: _idle,
           ),
@@ -913,7 +915,7 @@ void main() {
         await _runUnixWitness(
           _witnessIdleKeptAlive,
           srv: srv,
-          sockPath: sockPath,
+          sockPath: srv.unixSocketPath!,
         );
       }, timeout: const Timeout(Duration(seconds: 45)));
     },

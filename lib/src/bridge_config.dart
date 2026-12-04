@@ -20,7 +20,7 @@ class BridgeConfig {
     this.maxSeatsPerOrigin = defaultMaxSeatsPerOrigin,
     this.maxOpenConnections = 0,
     this.listenIPv6Loopback = false,
-    this.unixSocketPath,
+    this.unixSocketDir,
     this.securityContext,
     this.tlsHandshakeTimeout = defaultTlsHandshakeTimeout,
     this.healthPath,
@@ -124,30 +124,41 @@ class BridgeConfig {
   final bool listenIPv6Loopback;
 
   /// The optional unix-domain-socket listener (Linux and macOS only) -
-  /// when non-null, `start` also binds an HTTP listener on this filesystem
-  /// path for local command-line clients: the socket file's owner-only
-  /// permissions (mode 0600, enforced at bind by the system `/bin/chmod`
-  /// at its full path and verified before the listener serves) are the
-  /// transport boundary, and the socket's parent directory must already
-  /// be owner-only (mode 0700) - the file is born with the process's
-  /// permissions and tightens a moment later, so a permissive parent
-  /// fails the whole start naming the directory and the socket is only
-  /// ever created where no other user can traverse - there is no IP to
-  /// rebind and no Origin to read, so the request crosses the same single
-  /// admission step origin-less, by its token alone, behind the same Host
-  /// authority gate (an HTTP/1.1 client sends `Host: localhost`). A path
-  /// that is already occupied (any existing file, including a stale socket)
-  /// fails the whole start with [IntakeBindException] - the package never
-  /// deletes a path it did not create - and a successful stop removes the
-  /// socket file the package itself created, so a restart on the same path
-  /// rebinds cleanly. `null` (the default) keeps the option off. A value
-  /// that is empty or carries a NUL byte throws [ArgumentError] at server
-  /// construction, and so does any value at all on Windows - unix domain
-  /// sockets are not part of dart:io there. Setting it together with
-  /// [securityContext] also throws [ArgumentError] at construction: dart:io
-  /// has no secure unix-domain bind, and a listener that silently stays
-  /// plain under a TLS option would promise cover it does not deliver.
-  final String? unixSocketPath;
+  /// when non-null, `start` creates the socket home itself: a fresh
+  /// private directory inside the parent this option names (created with
+  /// the `localhost_bridge-` prefix), tightened to owner-only mode 0700
+  /// with the system `/bin/chmod` at its full path and verified by
+  /// reading the actual mode back before anything binds, and an HTTP
+  /// listener then binds on the socket file named `bridge.sock` inside
+  /// it for local command-line clients - there is no IP to rebind and no
+  /// Origin to read, so the request crosses the same single admission
+  /// step origin-less, by its token alone, behind the same Host authority
+  /// gate (an HTTP/1.1 client sends `Host: localhost`). The parent
+  /// directory itself must be an existing directory: a missing path, or
+  /// a path naming a regular file, fails the whole start with
+  /// [IntakeBindException] thrown through the `start` future and naming
+  /// the path; a parent writable by group or other is refused the same
+  /// way unless it carries the sticky bit S_ISVTX - a shared parent in
+  /// the `/tmp` shape (mode 1777) is accepted because only an entry's
+  /// owner may remove it there, while the same writability without the
+  /// bit (mode 0777) is refused, and an owner-only parent (mode 0700) is
+  /// always accepted. The socket file's owner-only permissions (mode
+  /// 0600, enforced and verified at bind by the same system tool) and
+  /// the private 0700 directory around it are the transport boundary.
+  /// [LocalIntakeServer.unixSocketPath] reads the live socket path while
+  /// the server listens. A stop, a pause, and a failed bind remove the
+  /// socket file and the private directory the package itself created -
+  /// never the host directory, never a foreign entry in it - and a
+  /// removal that fails warns quietly without breaking the stop, while
+  /// the next start always creates a fresh directory. `null` (the
+  /// default) keeps the option off. A value that is empty or carries a
+  /// NUL byte throws [ArgumentError] at server construction, and so does
+  /// any value at all on Windows - unix domain sockets are not part of
+  /// dart:io there. Setting it together with [securityContext] also
+  /// throws [ArgumentError] at construction: dart:io has no secure
+  /// unix-domain bind, and a listener that silently stays plain under a
+  /// TLS option would promise cover it does not deliver.
+  final String? unixSocketDir;
 
   /// The optional TLS transport - when non-null, the bridge's TCP listeners
   /// (the `127.0.0.1` listener and the optional `::1` listener) bind a
@@ -174,7 +185,7 @@ class BridgeConfig {
   /// risks documented in the README. `null` (the default) keeps the option
   /// off: every bind path stays letter identical to previous releases and
   /// the port speaks plain HTTP. Setting it together with
-  /// [unixSocketPath] throws [ArgumentError] at server construction (dart:io
+  /// [unixSocketDir] throws [ArgumentError] at server construction (dart:io
   /// has no secure unix-domain bind). The admission, the wire codes, and
   /// every reply contract are byte-for-byte the same over either transport
   /// - the one exception is the connection cap itself: with

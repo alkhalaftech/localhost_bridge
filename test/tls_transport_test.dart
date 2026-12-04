@@ -1103,7 +1103,7 @@ void main() {
         onCommand: (cmd) async => const CommandOutcome(ok: true),
         config: BridgeConfig(
           securityContext: _tlsContext(),
-          unixSocketPath: '/tmp/localhost_bridge_tls_conflict.sock',
+          unixSocketDir: '/tmp/localhost_bridge_tls_conflict',
         ),
       ),
       throwsA(
@@ -1114,7 +1114,7 @@ void main() {
         ),
       ),
       reason:
-          'the securityContext + unixSocketPath combination is rejected at '
+          'the securityContext + unixSocketDir combination is rejected at '
           'construction with its own message - no listener stays silently '
           'plain under a TLS option',
     );
