@@ -5152,7 +5152,7 @@ class LocalIntakeServer {
               // البايتات الواردة حرفاً إلى جوار الفك الواحد: توقيع
               // الاقتران يحكَم على تجزئة الوارد لا على إعادة ترميز النص
               final raw = builder.takeBytes();
-              settle(null, binary ? raw : utf8.decode(raw));
+              settle(null, binary ? raw : utf8.decode(raw), raw);
             } on FormatException catch (e) {
               settle(e);
             }
