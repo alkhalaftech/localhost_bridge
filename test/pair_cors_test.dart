@@ -1,8 +1,11 @@
 // شاهد صدى باب الاقتران على السلك (POST وOPTIONS على /pair): المؤهل
 // وحده يقرأ الرد — غير المؤهل يحجب المتصفح حكمه كله فلا يصير باب
-// الإقلاع قناة قراءة لكل صفحة. والمضادتان تثبتان أن الأصل المؤهل ما
-// زال يقرأ بابه نجاحاً ورفضاً. عناوين إنجليزية (حزمة منشورة)؛ الساعة
-// محقونة عبر nowMs فلا انتظار زمن ولا اعتماد على سرعة المشغّل.
+// الإقلاع قناة قراءة لكل صفحة. غير المؤهل هنا أصلُ اكتشاف سؤاله
+// معلّق: صدى القبول كان يجيب له بينما تأهيل الاقتران يستثنيه، فالاختبار
+// الحدّي على الفرق بين القاعدتين لا على الأجنبي الذي كان الpreflight
+// خاصته صامتاً أصلاً. والمضادتان تثبتان أن الأصل المؤهل ما زال يقرأ
+// بابه نجاحاً ورفضاً. عناوين إنجليزية (حزمة منشورة)؛ الساعة محقونة
+// عبر nowMs فلا انتظار زمن ولا اعتماد على سرعة المشغّل.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -62,9 +65,14 @@ LocalIntakeServer _server({required IntakeProtection pr, required _Rec rec}) =>
 IntakeProtection _strictListed(_Rec rec) =>
     IntakeProtection(telemetry: rec, nowMs: () => _clockMs[0])
       ..update(
-        policy: const OriginPolicy(
+        policy: OriginPolicy(
           allowed: ['https://portal.example'],
           requireOriginWithToken: true,
+          // نداء الموافقة مسلّح وجوابه لا يكتمل أبدا: الأصل الغريب يبقى
+          // سؤالاً معلّقاً لم يشهد له المستضيف — وصدى القبول يجيب له
+          // (أصل اكتشاف) بينما تأهيل الاقتران يستثنيه، فالفرق بين
+          // القاعدتين هو نفسه ما يقيسه الشاهد
+          onUnknownOrigin: (origin) => Completer<OriginConsent>().future,
         ),
         token: _t64,
       )
@@ -114,8 +122,9 @@ void main() {
     final srv = _server(pr: pr, rec: rec);
     final port = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
-    // أصلٌ خارج القائمة يصل الباب بجسم سليم: بوابة التأهيل ترفضه قبل
-    // حكم الرمز، والصدى بقرار التأهيل نفسه فلا ترويسة قراءة أصلاً
+    // أصل اكتشاف سؤاله معلّق يصل الباب بجسم سليم: صدى القبول كان يجيب
+    // له، وبوابة التأهيل ترفضه قبل حكم الرمز — والصدى بقرار التأهيل
+    // نفسه فلا ترويسة قراءة أصلاً
     final (status, body, headers) = await _send(
       port,
       origin: 'https://stranger.example',
@@ -138,7 +147,8 @@ void main() {
     final port = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
     // الpreflight على باب الاقتران يقرأ تأهيل الاقتران لا صدى القبول:
-    // الأصل غير المؤهل لا يرى ترويسة القراءة حتى على الـ204
+    // أصل الاكتشاف الذي كان صدى القبول يجيب preflight الخاص به لا يرى
+    // ترويسة القراءة على باب الاقتران حتى على الـ204
     final (status, _, headers) = await _send(
       port,
       method: 'OPTIONS',
