@@ -39,10 +39,20 @@ const results = document.getElementById('lab-results');
 const marks = [];
 function mark(line) { marks.push(line); results.textContent += line + '\\n'; }
 
-async function signProof(tokenHex, pairingId, method, path, cid) {
+// PAGE-PROOF-BEGIN
+// توقيع الصفحة بنفس طريقة التصميم حرفا: HMAC-SHA-256 عبر WebCrypto فوق
+// canonical = "v1\\n<pairingId>\\n<stamp>\\n<method>\\n<path>\\n<cid>\\n<sha256(body)>" —
+// 127.0.0.1 سياق آمن فcrypto.subtle متاح على http الحلقي، وسطر الجسم
+// الأخير يربط التوقيع ببايتات الجسم المرسلة بعينها
+async function signProof(tokenHex, pairingId, method, path, correlationId, body) {
   const stamp = Date.now();
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(body));
+  const bodyHex = Array.from(new Uint8Array(bodyDigest))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
   const canonical = 'v1\\n' + pairingId + '\\n' + stamp + '\\n' +
-                    method + '\\n' + path + '\\n' + cid;
+                    method + '\\n' + path + '\\n' + correlationId +
+                    '\\n' + bodyHex;
   const keyBytes = new Uint8Array(
       tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
   const key = await crypto.subtle.importKey(
@@ -53,6 +63,7 @@ async function signProof(tokenHex, pairingId, method, path, cid) {
       .map(b => b.toString(16).padStart(2, '0')).join('');
   return pairingId + '.' + stamp + '.' + sigHex;
 }
+// PAGE-PROOF-END
 
 (async () => {
   mark('EMU-PAGE-ORIGIN:' + location.origin);
@@ -87,7 +98,8 @@ async function signProof(tokenHex, pairingId, method, path, cid) {
     }
     if (pairRes.status === 200 && pairBody && pairBody.token) {
       const proof = await signProof(
-          pairBody.token, pairBody.pairingId, 'POST', '/', 'emu-paired-1');
+          pairBody.token, pairBody.pairingId, 'POST', '/', 'emu-paired-1',
+          '["EMULATOR-WITNESS"]');
       const signed = await fetch(BRIDGE, {
         method: 'POST',
         headers: {'Content-Type': 'application/json',

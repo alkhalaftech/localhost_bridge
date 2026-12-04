@@ -325,13 +325,20 @@ async function postJson(bridge, extraHeaders) {
   return boundedFetch(bridge, {method: 'POST', headers, body: '["BROWSER-LAB"]'});
 }
 
+// PAGE-PROOF-BEGIN
 // توقيع الصفحة بنفس طريقة التصميم حرفا: HMAC-SHA-256 عبر WebCrypto فوق
-// canonical = "v1\\n<pairingId>\\n<stamp>\\n<method>\\n<path>\\n<cid>" —
-// 127.0.0.1 سياق آمن فcrypto.subtle متاح على http الحلقي
-async function signProof(tokenHex, pairingId, method, path, correlationId) {
+// canonical = "v1\\n<pairingId>\\n<stamp>\\n<method>\\n<path>\\n<cid>\\n<sha256(body)>" —
+// 127.0.0.1 سياق آمن فcrypto.subtle متاح على http الحلقي، وسطر الجسم
+// الأخير يربط التوقيع ببايتات الجسم المرسلة بعينها
+async function signProof(tokenHex, pairingId, method, path, correlationId, body) {
   const stamp = Date.now();
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(body));
+  const bodyHex = Array.from(new Uint8Array(bodyDigest))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
   const canonical = 'v1\\n' + pairingId + '\\n' + stamp + '\\n' +
-                    method + '\\n' + path + '\\n' + correlationId;
+                    method + '\\n' + path + '\\n' + correlationId +
+                    '\\n' + bodyHex;
   const keyBytes = new Uint8Array(
       tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
   const key = await crypto.subtle.importKey(
@@ -342,6 +349,7 @@ async function signProof(tokenHex, pairingId, method, path, correlationId) {
       .map(b => b.toString(16).padStart(2, '0')).join('');
   return pairingId + '.' + stamp + '.' + sigHex;
 }
+// PAGE-PROOF-END
 
 (async () => {
   mark('LAB-PAGE-ORIGIN:' + location.origin);
@@ -449,7 +457,8 @@ async function signProof(tokenHex, pairingId, method, path, correlationId) {
       if (pairRes.status === 200 && pairBody && pairBody.token) {
         try {
           proof = await signProof(
-              pairBody.token, pairBody.pairingId, 'POST', '/', 'lab-paired-1');
+              pairBody.token, pairBody.pairingId, 'POST', '/', 'lab-paired-1',
+              '["BROWSER-LAB"]');
         } catch (browserError) {
           mark('LAB-PAIRED:SIGN-THREW');
         }
@@ -1460,6 +1469,323 @@ void main() {
       expect(marks, contains('LAB-STRICT-BARE:403:token_required'));
     },
   );
+
+  // قناة مقترنة على متصفح حقيقي: الاقتران عبر باب /pair، ثم الاعتماد
+  // على القناة بإثبات فراغ الجسم، ثم أوامر بأغلفة موقَّعة فرادى —
+  // أمرٌ يعبُر بتوقيع جسمه، وأمرٌ وقّع على بايتات أخرى فيقرأ
+  // token_required بلا أثر، وإعادة الغلاف الأسير فتقرأ
+  // pair_signature_replay، وأمرٌ صالح بعدها يثبت أن القناة بقيت
+  // مفتوحة عبر الرفضين
+  String pairedChannelPageOf({required int bridgePort, required String code}) =>
+      '''
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>localhost_bridge paired channel lab</title></head>
+<body>
+<pre id="lab-results"></pre>
+<script>
+'use strict';
+const BRIDGE = 'http://127.0.0.1:$bridgePort';
+const WS_URL = 'ws://127.0.0.1:$bridgePort/ws';
+const PAIRING_CODE = '$code';
+const CMD_BODY = '["BROWSER-LAB"]';
+const results = document.getElementById('lab-results');
+const marks = [];
+function mark(line) { marks.push(line); results.textContent += line + '\\n'; }
+const REPORT = new URLSearchParams(location.search).get('report') === '1';
+
+// PAGE-PROOF-BEGIN
+// توقيع الصفحة بنفس طريقة التصميم حرفا: HMAC-SHA-256 عبر WebCrypto فوق
+// canonical = "v1\\n<pairingId>\\n<stamp>\\n<method>\\n<path>\\n<cid>\\n<sha256(body)>" —
+// 127.0.0.1 سياق آمن فcrypto.subtle متاح على http الحلقي، وسطر الجسم
+// الأخير يربط التوقيع ببايتات الجسم المرسلة بعينها
+async function signProof(tokenHex, pairingId, method, path, correlationId, body) {
+  const stamp = Date.now();
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(body));
+  const bodyHex = Array.from(new Uint8Array(bodyDigest))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  const canonical = 'v1\\n' + pairingId + '\\n' + stamp + '\\n' +
+                    method + '\\n' + path + '\\n' + correlationId +
+                    '\\n' + bodyHex;
+  const keyBytes = new Uint8Array(
+      tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  const sig = await crypto.subtle.sign(
+      'HMAC', key, new TextEncoder().encode(canonical));
+  const sigHex = Array.from(new Uint8Array(sig))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  return pairingId + '.' + stamp + '.' + sigHex;
+}
+// PAGE-PROOF-END
+
+(async () => {
+  mark('LAB-WSPAIR-PAGE-ORIGIN:' + location.origin);
+  // مثبّت الزمن الافتراضي: الجلب المعلق يمسك الساعة كي تعبر إطارات
+  // القناة الحقيقية إلى الصفحة قبل التقاط الـDOM
+  const waiter = fetch('/ws-wait').catch(function () {});
+  const RESEND_LIMIT = 5;
+  const RESEND_GAP_MS = 250;
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pairOnce = () => fetch(BRIDGE + '/pair', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pairingCode: PAIRING_CODE}),
+  });
+  let pairRes = null;
+  let pairBody = null;
+  try {
+    pairRes = await pairOnce();
+    pairBody = await pairRes.json().catch(() => null);
+  } catch (browserError) {
+    mark('LAB-WSPAIR:PAIR-THREW');
+  }
+  if (pairRes && pairRes.status === 202 && pairBody && pairBody.pending === true) {
+    mark('LAB-WSPAIR-PENDING:202');
+    for (let attempt = 1; attempt <= RESEND_LIMIT; attempt++) {
+      await sleepMs(RESEND_GAP_MS);
+      pairRes = await pairOnce();
+      pairBody = await pairRes.json().catch(() => null);
+      mark('LAB-WSPAIR-RESEND:' + attempt + ':' + pairRes.status);
+      if (pairRes.status !== 202) break;
+    }
+    if (pairRes.status === 202) {
+      mark('LAB-WSPAIR-STILL-PENDING:' + RESEND_LIMIT);
+    } else {
+      mark('LAB-WSPAIR-RESOLVED:' + pairRes.status);
+    }
+  }
+  if (!(pairRes && pairRes.status === 200 && pairBody && pairBody.token)) {
+    mark('LAB-WSPAIR:PAIR-UNRESOLVED:' + (pairRes ? pairRes.status : 'none'));
+    await fetch('/ws-done').catch(function () {});
+    await waiter;
+    return;
+  }
+  // القناة المقترنة: الاعتماد بإثبات جسم الفراغ ثم الأغلفة الموقَّعة
+  const ws = new WebSocket(WS_URL);
+  const replies = [];
+  let wake = null;
+  ws.onmessage = function (e) {
+    replies.push(e.data);
+    if (wake) { const w = wake; wake = null; w(e.data); }
+  };
+  ws.onclose = function () {
+    replies.push(null);
+    if (wake) { const w = wake; wake = null; w(null); }
+  };
+  const nextReply = () => new Promise((resolve) => {
+    if (replies.length > 0) { const r = replies.shift(); resolve(r); }
+    else { wake = resolve; }
+  });
+  try {
+    // الاعتماد: رسالة بلا جسم أمر فسطر جسمها تجزئة الفراغ
+    const authProof = await signProof(
+        pairBody.token, pairBody.pairingId, 'WS', '/ws', 'lab-ws-auth', '');
+    ws.send(JSON.stringify({
+      pairing: authProof, correlationId: 'lab-ws-auth',
+    }));
+    mark('LAB-WSPAIR-AUTH-SENT');
+    // الأمر الموقَّع فرادى: الإثبات يوقّع بايتات جسمه بعينها
+    const cmdProof = await signProof(
+        pairBody.token, pairBody.pairingId, 'WS', '/ws', 'lab-ws-cmd-1',
+        CMD_BODY);
+    const cmdFrame = JSON.stringify({
+      pairing: cmdProof, correlationId: 'lab-ws-cmd-1', body: CMD_BODY,
+    });
+    ws.send(cmdFrame);
+    let r = await nextReply();
+    if (r === null) {
+      mark('LAB-WSPAIR-CMD:closed');
+    } else {
+      mark('LAB-WSPAIR-CMD:' +
+           (r.indexOf('"ok":true') !== -1 ? 'ok' : r));
+      // توقيع على بايتات أخرى فوق جسم الحاضر: token_required بلا أثر
+      const swapProof = await signProof(
+          pairBody.token, pairBody.pairingId, 'WS', '/ws', 'lab-ws-swap-1',
+          '["OTHER-BODY"]');
+      ws.send(JSON.stringify({
+        pairing: swapProof, correlationId: 'lab-ws-swap-1', body: CMD_BODY,
+      }));
+      r = await nextReply();
+      mark('LAB-WSPAIR-SWAP:' +
+           (r === null ? 'closed'
+                       : (r.indexOf('"token_required"') !== -1
+                          ? 'token_required' : r)));
+      // الغلاف الأسير لا يثبت مرتين: pair_signature_replay
+      ws.send(cmdFrame);
+      r = await nextReply();
+      mark('LAB-WSPAIR-REPLAY:' +
+           (r === null ? 'closed'
+                       : (r.indexOf('"pair_signature_replay"') !== -1
+                          ? 'pair_signature_replay' : r)));
+      // أمر صالح بعد الرفضين: القناة بقيت مفتوحة طوالهما
+      const goodProof = await signProof(
+          pairBody.token, pairBody.pairingId, 'WS', '/ws', 'lab-ws-cmd-2',
+          CMD_BODY);
+      ws.send(JSON.stringify({
+        pairing: goodProof, correlationId: 'lab-ws-cmd-2', body: CMD_BODY,
+      }));
+      r = await nextReply();
+      mark('LAB-WSPAIR-STILL-OPEN:' +
+           (r === null ? 'closed'
+                       : (r.indexOf('"ok":true') !== -1 ? 'ok' : r)));
+    }
+    ws.close();
+  } catch (browserError) {
+    mark('LAB-WSPAIR:THREW');
+  }
+  await fetch('/ws-done').catch(function () {});
+  await waiter;
+  mark('LAB-WSPAIR-END');
+  if (REPORT) {
+    try {
+      await fetch('/lab-report', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({marks: marks}),
+      });
+    } catch (browserError) {
+      mark('LAB-WSPAIR:REPORT-THREW');
+    }
+  }
+})();
+</script>
+</body>
+</html>
+''';
+
+  Future<(HttpServer, LocalIntakeServer, IntakeProtection, int, int, String)>
+  pairedChannelLab() async {
+    final token = generateBridgeToken();
+    final pageServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final pageOrigin = 'http://127.0.0.1:${pageServer.port}';
+    // شرط الطبقتين مع الاقتران المسلح: المصافحة تعبر بالأصل المدرج،
+    // والاعتماد بإثبات فراغ، وكل أمر بغلافه الموقَّع
+    final protection = IntakeProtection(telemetry: _RecordingTelemetry());
+    protection.update(
+      policy: OriginPolicy(allowed: [pageOrigin], requireOriginWithToken: true),
+      token: token,
+    );
+    protection.enablePairing(onPairingRequest: (request) async => true);
+    final bridge = LocalIntakeServer(
+      onCommand: (_) async => const CommandOutcome(ok: true),
+      telemetry: const SilentTelemetry(),
+      correlationIdGenerator: _labCorrelationId,
+      protection: protection,
+      config: const BridgeConfig(
+        wsPath: '/ws',
+        idleTimeout: Duration(seconds: 2),
+      ),
+      wsAuthTimeout: const Duration(milliseconds: 1200),
+    );
+    final bridgePort = await bridge.start(preferredPort: 0);
+    final offer = protection.startPairing();
+    final html = pairedChannelPageOf(bridgePort: bridgePort, code: offer.code);
+    final storyDone = Completer<void>();
+    pageServer.listen((request) async {
+      if (request.uri.path == '/ws-wait') {
+        // يمسك الجلب حتى تعبر علامات القصة الحقيقية كلها (أو مهلة
+        // حقيقية تحرره فالفشل صادق لا معلق)
+        try {
+          await storyDone.future.timeout(const Duration(seconds: 20));
+        } on TimeoutException {
+          // القصة لم تُعلن نهايتها: حرر الجلب ليكمل المتصفح بالفشل الصادق
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"waited":true}');
+        await request.response.close();
+        return;
+      }
+      if (request.uri.path == '/ws-done') {
+        if (!storyDone.isCompleted) storyDone.complete();
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"done":true}');
+        await request.response.close();
+        return;
+      }
+      if (request.uri.path != '/') {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+      request.response.headers.contentType = ContentType.html;
+      request.response.write(html);
+      await request.response.close();
+    }, onError: (Object error) => pageListenerErrors.add(error));
+    return (pageServer, bridge, protection, pageServer.port, bridgePort, token);
+  }
+
+  scene('the paired channel authenticates with a blank-body proof and takes '
+      'every command as its own signed envelope: a good command crosses, '
+      'a proof signed over other bytes reads token_required, the captured '
+      'envelope replays pair_signature_replay, and the channel stays open '
+      'through both refusals', () async {
+    final (pageServer, bridge, protection, pagePort, _, _) =
+        await pairedChannelLab();
+    addTearDown(pageServer.close);
+    addTearDown(bridge.stop);
+    addTearDown(protection.dispose);
+    final dom = _flat(
+      await _dumpDom(
+        'http://127.0.0.1:$pagePort/',
+        'j4-paired-channel-dom.txt',
+        virtualTimeBudgetMs: 60000,
+      ),
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-PENDING:202\n'),
+      reason:
+          'the host confirmation rides a future, so the channel story '
+          'reads the honest 202 first',
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-RESOLVED:200\n'),
+      reason: 'the bounded re-send delivers the token for the channel',
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-AUTH-SENT\n'),
+      reason: 'the blank-body proof opened the paired channel',
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-CMD:ok\n'),
+      reason:
+          'the signed envelope crossed: the proof bound to its body '
+          'bytes admitted the command on the paired channel',
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-SWAP:token_required\n'),
+      reason:
+          'a proof signed over other bytes refuses against the body that '
+          'actually arrived - the standing code, read by the browser',
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-REPLAY:pair_signature_replay\n'),
+      reason:
+          'the captured envelope never proves twice - the replay memory '
+          'guards every command',
+    );
+    expect(
+      dom,
+      contains('LAB-WSPAIR-STILL-OPEN:ok\n'),
+      reason:
+          'a fresh signed command crosses after both refusals - every '
+          'refusal was a frame rejection and the channel stayed open',
+    );
+    expect(
+      dom,
+      isNot(contains('LAB-WSPAIR:THREW\n')),
+      reason:
+          'the channel story never threw (the newline anchors the '
+          'verdict line, not the page source)',
+    );
+  });
 
   // صفحة قناة المضيف: الرد المتدفق ثم الويب سوكيت — سيناريوهان
   // مواطنان دائمان على متصفح حقيقي، على جسر مخصص لهما (الخيارات

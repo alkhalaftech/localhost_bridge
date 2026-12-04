@@ -8,7 +8,7 @@ possession, not a shared string - and no page pairs without the host's
 own confirmation. The host arms pairing
 (`IntakeProtection.enablePairing`, which now takes the required
 `onPairingRequest` callback), opens a one-time session (`startPairing()`
-at `example/pairing_page.dart:343`), and shows the six-digit code on
+at `example/pairing_page.dart:344`), and shows the six-digit code on
 **its own channel** — the terminal print right below it in `main()`
 (`example/pairing_page.dart:533`). The page sends that code with its
 origin to `POST /pair`; the bridge asks the host exactly once with a
@@ -22,12 +22,14 @@ refuses (or the window closes unanswered) and the code reads
 so no window outlives its question. From then on the page never sends
 the token raw again: every command carries an `X-Bridge-Pairing` proof —
 HMAC-SHA-256 over `v1 / pairingId / stamp / METHOD / path /
-correlationId` (`pairProof` at `example/pairing_page.dart:232`, the
-Dart translation of the WebCrypto snippet in the README's pairing
-section).
+correlationId / sha256(body)` (`pairProof` at
+`example/pairing_page.dart:235`, the Dart translation of the WebCrypto
+snippet in the README's pairing section) - the final line binds the
+signature to the exact body bytes the request sends, so a proof proves
+one body and nothing else.
 
 The policy shape is the whole idea in one line: `allowed: [...],
-requireOriginWithToken: true` (`example/pairing_page.dart:294`) — a
+requireOriginWithToken: true` (`example/pairing_page.dart:298`) — a
 qualified origin without a proof reads `403 token_required`, and no
 shared token exists in this example at all. The approval itself is the
 host's decision and the host's responsibility: the callback shows the
@@ -64,16 +66,17 @@ answer by the deadline is a refusal. Ctrl+C stops it.
 Where to look
 -------------
 
-- `example/pairing_page.dart:232` — `pairProof`: the canonical string
-  and the exact header value the bridge verifies.
-- `example/pairing_page.dart:272` — `_runSelfCheck`: the pairing
+- `example/pairing_page.dart:235` — `pairProof`: the canonical string
+  (its final line is the body hash) and the exact header value the
+  bridge verifies.
+- `example/pairing_page.dart:276` — `_runSelfCheck`: the pairing
   journey over the wire, one check per step, through the real
   `202 pending` route.
-- `example/pairing_page.dart:294` — the policy that makes a proof
+- `example/pairing_page.dart:298` — the policy that makes a proof
   mandatory on the listed origin.
-- `example/pairing_page.dart:297` — the `onPairingRequest` callback:
+- `example/pairing_page.dart:306` — the `onPairingRequest` callback:
   the host question, its prompt window closing at `request.decideBy`.
-- `example/pairing_page.dart:343` — `startPairing()`: the host shows
+- `example/pairing_page.dart:344` — `startPairing()`: the host shows
   the code where only the human reads it.
 - `example/pairing_page.dart:35` — `_readApproval`: the interactive
   answer reader, a y/N line against the window deadline.

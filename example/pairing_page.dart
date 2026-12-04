@@ -226,20 +226,24 @@ List<int> _hexBytes(String hex) => [
 ];
 
 /// The `X-Bridge-Pairing` value for one request: HMAC-SHA-256 over
-/// `v1 / pairingId / stamp / METHOD / path / correlationId`, keyed by the
-/// raw bytes of the paired token - the exact proof the bridge verifies.
-/// Keep stamps unique: never sign twice in one millisecond.
+/// `v1 / pairingId / stamp / METHOD / path / correlationId / sha256(body)`,
+/// keyed by the raw bytes of the paired token - the exact proof the bridge
+/// verifies, with the body hash as the canonical text's final line so a
+/// proof proves one body and nothing else. [body] is the request body
+/// exactly as it will be sent. Keep stamps unique: never sign twice in
+/// one millisecond.
 String pairProof({
   required String pairingId,
   required String pairedTokenHex,
   required String method,
   required String path,
   required String correlationId,
+  required String body,
 }) {
   final stamp = DateTime.now().millisecondsSinceEpoch;
   final canonical =
       'v1\n$pairingId\n$stamp\n${method.toUpperCase()}\n$path\n'
-      '$correlationId';
+      '$correlationId\n${_hex(_sha256(utf8.encode(body)))}';
   final signature = _hex(
     _hmacSha256(_hexBytes(pairedTokenHex), utf8.encode(canonical)),
   );
@@ -416,7 +420,8 @@ Future<bool> _runSelfCheck() async {
       'answered $tokenStatus ${tokenBody.trim()}',
     );
 
-    // الطلب الموقَّع: إثبات مستقل البناء يُقبَل من مدقّق الجسر
+    // الطلب الموقَّع: إثبات مستقل البناء يُقبَل من مدقّق الجسر —
+    // والتوقيع على جسم الطلب الفعلي بعينه
     final signedHeaders = {
       'X-Bridge-Pairing': pairProof(
         pairingId: '${paired['pairingId']}',
@@ -424,6 +429,7 @@ Future<bool> _runSelfCheck() async {
         method: 'POST',
         path: '/',
         correlationId: 'pair-check-1',
+        body: '["HELLO"]',
       ),
       'X-Correlation-Id': 'pair-check-1',
     };
