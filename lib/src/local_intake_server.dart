@@ -4655,6 +4655,12 @@ class LocalIntakeServer {
       );
       return;
     }
+    // القناة المعتمدة بإثبات اقتران: كل أمر غلاف موقَّع فرادى — مسار
+    // الرسالة الخام لا يُلمس إطلاقاً (القناة المعتمدة بالتوكن سلكها
+    // حرفاً كما هو من تحت هنا)
+    if (auth.acceptedPath == IntakeAdmissionPath.originWithPairedToken) {
+      return _wsHandlePairedCommand(ws, message, auth);
+    }
     if (!_jsonShapeWithinLimits(
       body,
       config.maxJsonElements,
@@ -4763,6 +4769,216 @@ class LocalIntakeServer {
         headers: {'x-correlation-id': correlationId},
         correlationId: correlationId,
         admission: auth,
+        cancellation: cancelSignal,
+      ),
+    );
+    unawaited(
+      commandFuture.then<void>(
+        (_) => _liveSignals.remove(cancelSignal),
+        onError: (Object _, StackTrace _) => _liveSignals.remove(cancelSignal),
+      ),
+    );
+    final (awaited, budgetExpired) = await _awaitCommandFuture(
+      commandFuture,
+      cancelSignal,
+    );
+    Map<String, Object?> reply;
+    if (budgetExpired || awaited == null) {
+      reply = <String, Object?>{
+        'ok': false,
+        'error': 'handler_timeout',
+        'message': 'The command handler exceeded its time budget',
+      };
+    } else {
+      reply = _contractFrame(awaited, verbose);
+    }
+    try {
+      ws.add(jsonEncode(reply));
+    } on Object {
+      // القناة ماتت وسط الرد — الحلقة تجيب موتها
+    }
+  }
+
+  // رسالة أمر واحدة على قناة معتمدة بإثبات اقتران: الغلاف
+  // {"pairing","correlationId","body"} حصراً — pairing إثبات هذه
+  // الرسالة وحدها يوقّع WS والمسار ومعرّف الارتباط وتجزئة بايتات
+  // body (نص الأمر كما تحمله أجسام HTTP)، وcorrelationId إلزامي
+  // لأن التوقيع يوقّعه، وغياب pairing أمرٌ بلا إثبات يقرأ
+  // token_required من سجل القبول نفسه. وكل أمر يمر بخطوة قبول
+  // وتسوية كاملة كالأولى فتحرسه ذاكرة الإعادة نفسها وتدخل حصة
+  // الأصل كما تدخلها أوامر HTTP. كل رفض هنا إطار رفض والقناة تبقى:
+  // غلاف فاسد أو معرّف مخالف للعقد bad_request، وبلا إثبات صحيح
+  // token_required، ومكرر pair_signature_replay، ورفض الحصة كذلك.
+  // والقناة المعتمدة بالتوكن لا تمر من هنا أصلاً فسلكها الخام باقٍ
+  // حرفاً.
+  Future<void> _wsHandlePairedCommand(
+    WebSocket ws,
+    Object? message,
+    IntakeAdmission auth,
+  ) async {
+    final verbose = auth.verboseErrors;
+    // ١) الغلاف: كائن JSON بمفاتيحه المعروفة حصراً — ثلاثة بالإثبات
+    // أو اثنان بلا إثبات، وما سواهما (مفتاح زائد أو ناقص للجسم أو
+    // للمعرف أو معرف مخالف لعقده أو قيمة إثبات ليست نصاً) غلاف فاسد
+    String? envelopeProof;
+    var envelopeCid = '';
+    String? commandBody;
+    Object? envelope;
+    if (message is String) {
+      try {
+        envelope = jsonDecode(message);
+      } on FormatException {
+        // ليس JSON: غلاف فاسد شكلاً
+      }
+    }
+    if (envelope is Map) {
+      final keys = envelope.keys.toSet();
+      final cidValue = envelope['correlationId'];
+      final bodyValue = envelope['body'];
+      final proofValue = envelope['pairing'];
+      final cidOk = cidValue is String && _cidAllowed.hasMatch(cidValue);
+      final proofAbsent =
+          keys.length == 2 &&
+          keys.containsAll(const <String>{'correlationId', 'body'});
+      final proofPresent =
+          keys.length == 3 &&
+          keys.containsAll(const <String>{
+            'pairing',
+            'correlationId',
+            'body',
+          }) &&
+          proofValue is String &&
+          proofValue.isNotEmpty;
+      if (cidOk && bodyValue is String && (proofAbsent || proofPresent)) {
+        envelopeCid = cidValue;
+        commandBody = bodyValue;
+        if (proofPresent) envelopeProof = proofValue;
+      }
+    }
+    if (commandBody == null) {
+      return _wsReplyOnce(
+        ws,
+        'bad_request',
+        'A paired channel takes every command as {"pairing": <proof>, '
+            '"correlationId": <id>, "body": <command text>} - the '
+            'envelope is malformed',
+      );
+    }
+    // ٢) خطوة القبول والتسوية كاملة لكل رسالة: الإثبات يتحقق كاملاً
+    // في مكانه على تجزئة بايتات الجسم الحاضر — فشله أو إعادته أو رفض
+    // حصته إطار رفض من سجل القبول والقناة تبقى
+    final admission = await protection.admit(
+      origin: auth.origin,
+      pairingProof: envelopeProof,
+      proofBodySha256: hexEncode(sha256(utf8.encode(commandBody))),
+      path: config.wsPath ?? '/',
+      method: 'WS',
+      correlationId: envelopeCid,
+      demandCredential: true,
+    );
+    admission.settle();
+    final rejection = admission.rejection;
+    if (rejection != null) {
+      // عدّ الخادم من العداد الواحد — سجل القبول عدّ أثره وحده،
+      // والرمز الحقيقي من السجل في إطار الرفض والقناة باقية
+      _noteRejection(rejection.code);
+      try {
+        ws.add(
+          jsonEncode(<String, Object?>{
+            'ok': false,
+            'error': rejection.code,
+            'message': rejection.message,
+          }),
+        );
+      } on Object {
+        // القناة ماتت وسط الرد — الحلقة تجيب موتها
+      }
+      return;
+    }
+    // ٣) فحوص الحمولة على نص الأمر بذاتها وأكوادها المسجلة — بعد
+    // التسوية كما على باب HTTP، والقناة تبقى بعد كل رفض
+    if (!_jsonShapeWithinLimits(
+      commandBody,
+      config.maxJsonElements,
+      config.maxJsonDepth,
+    )) {
+      return _wsReplyOnce(
+        ws,
+        'payload_too_complex',
+        'Message has too many JSON elements or is nested too deeply '
+            '(over ${config.maxJsonElements} elements or '
+            '${config.maxJsonDepth} deep) — send fewer, shallower '
+            'elements',
+      );
+    }
+    if (config.requireValidJsonShape && !_jsonShapeComplete(commandBody)) {
+      return _wsReplyOnce(
+        ws,
+        'malformed_json_shape',
+        'Message claims a JSON container shape but is not structurally '
+            'complete — send the whole JSON document',
+      );
+    }
+    final List<String> payloads;
+    try {
+      payloads = _extractPayloads(commandBody, declaredJson: false);
+    } on _UnsupportedPayloadShapeException {
+      return _wsReplyOnce(
+        ws,
+        'unsupported_payload_shape',
+        'JSON message has a known-but-unsupported shape (object without '
+            'known command keys)',
+      );
+    } on _StrictPayloadItemException {
+      return _wsReplyOnce(
+        ws,
+        'invalid_payload_item',
+        'Command list carries a non-string or empty element (strict item '
+            'checking is on)',
+      );
+    } on _InvalidJsonException {
+      return _wsReplyOnce(ws, 'invalid_json', 'The message is not valid JSON');
+    } on _NonJsonBodyException {
+      return _wsReplyOnce(
+        ws,
+        'non_json_body',
+        'This channel accepts JSON messages only — send the command as JSON',
+      );
+    }
+    if (payloads.isEmpty) {
+      return _wsReplyOnce(
+        ws,
+        'empty_payload',
+        'No valid command payload found in the message',
+      );
+    }
+    // ٤) سقف العمل الحي: بوابته نفسها في الرد الواحد — ورفض الحصة
+    // هنا إطار رفض والقناة تبقى لأمر تالٍ
+    if (_activeRequests + _activeOrphans > config.maxConcurrentRequests) {
+      final line = _orphanBusyWarnThrottle.admit(
+        'intake busy: $_activeOrphans orphan handler(s) still running — '
+        'rejecting before invoking another',
+      );
+      if (line != null) {
+        _tel.warn(line, category: BridgeCategory.network);
+      }
+      return _wsReplyOnce(
+        ws,
+        'server_busy',
+        'The server is busy right now — please retry shortly',
+      );
+    }
+    // ٥) تسليم الأمر: سجل القبول هو أمر هذه الرسالة لا اعتماد القناة —
+    // ومعرف الارتباط هو الموقَّع في الغلاف
+    final cancelSignal = CommandCancelSignal();
+    _liveSignals.add(cancelSignal);
+    final commandFuture = onCommand(
+      TrustedCommand(
+        source: admission.origin ?? 'unknown-origin',
+        payloads: payloads,
+        headers: {'x-correlation-id': envelopeCid},
+        correlationId: envelopeCid,
+        admission: admission,
         cancellation: cancelSignal,
       ),
     );

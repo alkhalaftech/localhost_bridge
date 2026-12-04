@@ -2,7 +2,10 @@
 // through the single admission step (the standing wire codes refuse it
 // before the upgrade), the first message carries the credential (the
 // token or a pairing signature) within the auth deadline, and every
-// inbound message is a command passing the same payload checks. The
+// inbound message is a command passing the same payload checks - on a
+// pairing-authenticated channel each command rides its own signed
+// {"pairing","correlationId","body"} envelope, while a token channel
+// keeps its raw message. The
 // channel holds one concurrency seat for its lifetime - the seat caps
 // bound the live connections exactly like they bound the live commands.
 import 'dart:async';
@@ -11,7 +14,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:localhost_bridge/localhost_bridge.dart';
-import 'package:localhost_bridge/src/digest.dart' show hexEncode, hmacSha256;
+import 'package:localhost_bridge/src/digest.dart'
+    show hexEncode, hmacSha256, sha256;
 import 'package:test/test.dart';
 
 final _token = generateBridgeToken();
@@ -802,8 +806,10 @@ void main() {
       expect(outcome.token, isNotNull);
       final pairingId = outcome.pairingId!;
       final stamp = DateTime.now().millisecondsSinceEpoch;
-      String sign(String method, String cid) {
-        final canonical = 'v1\n$pairingId\n$stamp\n$method\n/ws\n$cid';
+      String sign(String method, String cid, {String body = ''}) {
+        final bodySha = hexEncode(sha256(utf8.encode(body)));
+        final canonical =
+            'v1\n$pairingId\n$stamp\n$method\n/ws\n$cid\n$bodySha';
         final key = List<int>.generate(
           32,
           (i) =>
@@ -816,14 +822,22 @@ void main() {
         'ws://127.0.0.1:${c.srv.port}/ws',
         headers: {'Origin': 'https://portal.example'},
       ).timeout(const Duration(seconds: 5));
+      // اعتماد القناة: رسالة بلا جسم أمر فسطر جسمها تجزئة الفراغ
       ws.add(
         jsonEncode({
-          'pairing': sign('WS', 'ws-pair-1'),
+          'pairing': sign('WS', 'ws-pair-1', body: ''),
           'correlationId': 'ws-pair-1',
         }),
       );
-      // باب مفتوح: لا رد اعتماد ولا إغلاق — أمرٌ يجيب
-      ws.add(jsonEncode(['PAIRED-CMD']));
+      // أمر الغلاف الموقَّع فرادى: الإثبات يوقّع WS والمسار والمعرّف
+      // وتجزئة بايتات جسم الأمر
+      ws.add(
+        jsonEncode({
+          'pairing': sign('WS', 'ws-cmd-1', body: '["PAIRED-CMD"]'),
+          'correlationId': 'ws-cmd-1',
+          'body': '["PAIRED-CMD"]',
+        }),
+      );
       final (replies, _) = await readUntil(ws, 1);
       expect(replies.single, contains('"ok":true'));
       await ws.close();
