@@ -518,4 +518,86 @@ void main() {
     final goodReply = await _nextReply(queue);
     expect(goodReply, contains('"ok":true'));
   });
+
+  test('a deferred proof refuses settle until provesBody succeeds', () async {
+    final (pr, token, pairingId) = await _paired();
+    final proof = _sign(
+      token: token,
+      pairingId: pairingId,
+      correlationId: 'bind-defer-1',
+      body: '["CMD"]',
+    );
+    final a = await pr.admit(
+      origin: _origin,
+      pairingProof: proof,
+      method: 'POST',
+      path: '/',
+      correlationId: 'bind-defer-1',
+    );
+    expect(a.acceptedPath, IntakeAdmissionPath.originWithPairedToken);
+    expect(
+      a.awaitsBodyProof,
+      isTrue,
+      reason: 'the HTTP door deferred the signature to the body',
+    );
+    // الحارس: التسوية قبل الإثبات استدعاء خاطئ صارخ لا قبول صامت
+    expect(
+      () => a.settle(),
+      throwsStateError,
+      reason:
+          'settling before the proof would accept a signature that was '
+          'never judged',
+    );
+    // والإثبات الفاشل لا يفتح التسوية
+    expect(a.provesBody(utf8.encode('["OTHER"]')), isFalse);
+    expect(() => a.settle(), throwsStateError);
+    // الإثبات الصحيح يفتحها والتأثير يهبط فعلاً: مفتاح الإعادة مسجل
+    expect(a.provesBody(utf8.encode('["CMD"]')), isTrue);
+    a.settle();
+    expect(a.rejection, isNull);
+    final twin = await pr.admit(
+      origin: _origin,
+      pairingProof: proof,
+      method: 'POST',
+      path: '/',
+      correlationId: 'bind-defer-1',
+    );
+    twin.settle();
+    expect(
+      twin.rejection?.code,
+      'pair_signature_replay',
+      reason: 'the settle after prove recorded the replay key for real',
+    );
+  });
+
+  test(
+    'provesBody sticks to its success and a settled record proves nothing',
+    () async {
+      final (pr, token, pairingId) = await _paired();
+      final proof = _sign(
+        token: token,
+        pairingId: pairingId,
+        correlationId: 'bind-stick-1',
+        body: '["CMD"]',
+      );
+      final a = await pr.admit(
+        origin: _origin,
+        pairingProof: proof,
+        method: 'POST',
+        path: '/',
+        correlationId: 'bind-stick-1',
+      );
+      expect(a.provesBody(utf8.encode('["CMD"]')), isTrue);
+      // النجاح لصق بالسجل: نداء لاحق ببايتات أخرى لا ينقض ما ثبت
+      expect(
+        a.provesBody(utf8.encode('["OTHER"]')),
+        isTrue,
+        reason: 'a proven fact does not unprove on a later call',
+      );
+      a.settle();
+      // وبعد التسوية لا يثبت السجل شيئاً ولا ينتظر جسماً
+      expect(a.awaitsBodyProof, isFalse);
+      expect(a.provesBody(utf8.encode('["CMD"]')), isFalse);
+    },
+  );
 }
