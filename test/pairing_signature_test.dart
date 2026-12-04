@@ -1,8 +1,9 @@
 // شاهد توقيع الاقتران (إثبات الحيازة بـ HMAC): التوكن لا يسافر خاماً
 // في طلبات الصفحة المقترنة، بل توقيع كل طلب على الطابع ومعرف الارتباط
-// والطريقة والمسار. تكرار توقيع قديم يُرفض، وتوقيع بمفتاح أصل آخر يُرفض،
-// والتوقيع الصحيح يعبر. طريقة البناء المكتوبة في تقرير التصميم قبل الكود:
-// canonical = "v1\n<pairingId>\n<stampMs>\n<METHOD>\n<path>\n<correlationId>"
+// والطريقة والمسار وجسمه. تكرار توقيع قديم يُرفض، وتوقيع بمفتاح أصل آخر
+// يُرفض، والتوقيع الصحيح يعبر. طريقة البناء المكتوبة في تقرير التصميم
+// قبل الكود:
+// canonical = "v1\n<pairingId>\n<stampMs>\n<METHOD>\n<path>\n<correlationId>\n<sha256(body)>"
 // signature = hex(hmacSha256(utf8(token), utf8(canonical))).
 import 'dart:async';
 import 'dart:convert';
@@ -10,7 +11,8 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
-import 'package:localhost_bridge/src/digest.dart' show hexEncode, hmacSha256;
+import 'package:localhost_bridge/src/digest.dart'
+    show hexEncode, hmacSha256, sha256;
 
 const _t64 = 'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
 
@@ -78,22 +80,31 @@ Future<(IntakeProtection, String, String)> _strictPaired({_Rec? rec}) async {
   return (protection, out.token!, out.pairingId!);
 }
 
+// تجزئة الجسم سداسياً صغيراً — سطر الجسم الأخير في canonical، وما
+// توقّعَ عليه التوقيع هو ما تُحكَم به provesBody أو الوسط الممرَّر
+String _bodySha(String body) => hexEncode(sha256(utf8.encode(body)));
+
+// تجزئة الفراغ الثابتة — جسم كل شهادات هذا الملف المباشرة (لا السلكية)
+final _blankBodySha = _bodySha('');
+
 // يبني ترويسة التوقيع بنفس طريقة الصفحة حرفا — الطابع من ساعة الجدار
-// الحقيقية (نافذة الانحراف تُقاس عليها)، والcanonical بنص التصميم،
-// والمفتاح بايتات التوكن الخام الاثنتان والثلاثون مفكوكة من الhex
-// (النثر الحاكم للتصميم — الذي أمسكه شاهد المتصفح حين اتفق جانبا
-// Dart على utf8(السلسلة))
+// الحقيقية (نافذة الانحراف تُقاس عليها)، والcanonical بنص التصميم
+// بسطر الجسم الأخير، والمفتاح بايتات التوكن الخام الاثنتان والثلاثون
+// مفكوكة من الhex (النثر الحاكم للتصميم — الذي أمسكه شاهد المتصفح
+// حين اتفق جانبا Dart على utf8(السلسلة))
 String _sign({
   required String token,
   required String pairingId,
   String method = 'POST',
   String path = '/',
   String correlationId = '',
+  String body = '',
   int? stampOverride,
 }) {
   final stamp = stampOverride ?? DateTime.now().millisecondsSinceEpoch;
   final canonical =
-      'v1\n$pairingId\n$stamp\n${method.toUpperCase()}\n$path\n$correlationId';
+      'v1\n$pairingId\n$stamp\n${method.toUpperCase()}\n$path\n'
+      '$correlationId\n${_bodySha(body)}';
   final keyBytes = [
     for (var i = 0; i + 1 < token.length; i += 2)
       int.parse(token.substring(i, i + 2), radix: 16),
@@ -121,6 +132,7 @@ void main() {
       method: 'POST',
       path: '/',
       pairingProof: proof,
+      proofBodySha256: _blankBodySha,
     );
     a.settle();
     expect(a.rejection, isNull);
@@ -136,12 +148,14 @@ void main() {
     final first = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: proof,
+      proofBodySha256: _blankBodySha,
     );
     first.settle();
     expect(first.rejection, isNull);
     final second = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: proof,
+      proofBodySha256: _blankBodySha,
     );
     second.settle();
     expect(second.rejection?.code, 'pair_signature_replay');
@@ -158,6 +172,7 @@ void main() {
         pairingId: pairingId,
         correlationId: 'after-replay',
       ),
+      proofBodySha256: _blankBodySha,
     );
     fresh.settle();
     expect(
@@ -187,6 +202,7 @@ void main() {
         correlationId: 'same-ms-a',
         stampOverride: stamp,
       ),
+      proofBodySha256: _blankBodySha,
     );
     first.settle();
     expect(first.rejection, isNull);
@@ -199,6 +215,7 @@ void main() {
         correlationId: 'same-ms-b',
         stampOverride: stamp,
       ),
+      proofBodySha256: _blankBodySha,
     );
     second.settle();
     expect(
@@ -222,6 +239,7 @@ void main() {
     final a = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: stale,
+      proofBodySha256: _blankBodySha,
     );
     a.settle();
     expect(a.rejection?.code, 'pair_signature_replay');
@@ -239,6 +257,7 @@ void main() {
       final a = await pr.admit(
         origin: 'https://stranger.example',
         pairingProof: bProof,
+        proofBodySha256: _blankBodySha,
       );
       a.settle();
       expect(a.rejection?.code, 'origin_not_listed');
@@ -264,6 +283,7 @@ void main() {
       final cross = await pr.admit(
         origin: 'https://portal.example',
         pairingProof: crossProof,
+        proofBodySha256: _blankBodySha,
       );
       cross.settle();
       expect(cross.rejection?.code, 'token_required');
@@ -288,6 +308,7 @@ void main() {
     final a = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: tampered,
+      proofBodySha256: _blankBodySha,
     );
     a.settle();
     expect(a.rejection?.code, 'token_required');
@@ -295,6 +316,7 @@ void main() {
     final malformed = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: '$pairingId.not-a-number.${'a' * 64}',
+      proofBodySha256: _blankBodySha,
     );
     malformed.settle();
     expect(malformed.rejection?.code, 'token_required');
@@ -302,6 +324,7 @@ void main() {
     final unknownId = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: _sign(token: token, pairingId: '0123456789abcdef'),
+      proofBodySha256: _blankBodySha,
     );
     unknownId.settle();
     expect(unknownId.rejection?.code, 'token_required');
@@ -315,6 +338,7 @@ void main() {
     final a = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: proof,
+      proofBodySha256: _blankBodySha,
     );
     a.settle();
     expect(a.rejection?.code, 'token_required');
@@ -339,6 +363,7 @@ void main() {
     final a = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: proof,
+      proofBodySha256: _blankBodySha,
     );
     a.settle();
     expect(a.rejection?.code, 'token_required');
@@ -407,10 +432,13 @@ void main() {
       }
     }
 
+    // الشهادة السلكية توقّع جسم الطلب الفعلي — الباب يقرأ البايتات
+    // ويحكم التوقيع على تجزئتها
     final proof = _sign(
       token: token,
       pairingId: pairingId,
       correlationId: 'sig-round-1',
+      body: '["CMD"]',
     );
     final (status, body, headers) = await send(proof: proof);
     expect(status, 200, reason: 'the paired page sends and reads');
@@ -454,6 +482,7 @@ void main() {
           correlationId: 'c$i',
           stampOverride: base + i,
         ),
+        proofBodySha256: _blankBodySha,
         correlationId: 'c$i',
       );
       a.settle();
@@ -475,6 +504,7 @@ void main() {
     final replayCheck = await pr.admit(
       origin: 'https://portal.example',
       pairingProof: evicted,
+      proofBodySha256: _blankBodySha,
       correlationId: 'c0',
     );
     replayCheck.settle();

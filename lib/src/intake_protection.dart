@@ -387,8 +387,10 @@ class IntakeAdmission {
   /// and only that refusal's effects land - read [rejection] and
   /// [acceptedPath] after this call for the final verdict.
   ///
-  /// Throws [StateError] on a hand-built [IntakeAdmission.unrecorded] or a
-  /// second settle of the same record.
+  /// Throws [StateError] on a hand-built [IntakeAdmission.unrecorded], a
+  /// second settle of the same record, or a paired proof deferred to
+  /// [provesBody] whose body has not proven itself yet - settle before
+  /// the proof would accept a signature that was never judged.
   void settle() {
     final owner = _owner;
     final decision = _decision;
@@ -401,6 +403,15 @@ class IntakeAdmission {
     if (decision.settled) {
       throw StateError(
         'this admission was already settled - one settle per request',
+      );
+    }
+    // الإثبات المُرجأ لا يُسوَّى قبل أن يُثبت جسمه: التسوية قبله كانت
+    // ستقبل توقيعاً لم يُحكَم أبداً — والباب الذي أرجأ التحقق يستدعي
+    // provesBody أولاً بالبايتات الواردة
+    if (decision.pairPrecheck != null && !decision.bodyProofVerified) {
+      throw StateError(
+        'this admission awaits its body proof - call provesBody with the '
+        'request body bytes before settle',
       );
     }
     decision.settled = true;
@@ -457,6 +468,54 @@ class IntakeAdmission {
     }
     owner._noteAuthority(reason, origin);
   }
+
+  /// Whether this record holds a pairing proof whose signature half is
+  /// still deferred - the HTTP door built it with `proofBodySha256` null,
+  /// the pre-body checks cleared, and the acceptance now waits for
+  /// [provesBody] over the bytes that actually arrive. False once the
+  /// record settled, and false for every verdict that needs no body (a
+  /// token admission, a rejection, a proof verified in place).
+  bool get awaitsBodyProof {
+    final decision = _decision;
+    return decision != null &&
+        decision.pairPrecheck != null &&
+        !decision.settled;
+  }
+
+  /// Verifies the deferred proof's signature against [bodyBytes] - the
+  /// request body exactly as it arrived, before any decoding. Returns
+  /// true when the signature over the canonical text (whose final line is
+  /// the lowercase-hex SHA-256 of these bytes) verifies; the record may
+  /// then settle. Returns false when the bytes differ by so much as one
+  /// from what the proof signed, when the record carries no deferred
+  /// proof, or when it already settled - a false result settles nothing,
+  /// so a refused proof leaves no replay stamp, no quota seat, and no
+  /// security line behind. A success is sticky for the record's life: the
+  /// proven fact does not unprove on a later call.
+  bool provesBody(List<int> bodyBytes) {
+    final owner = _owner;
+    final decision = _decision;
+    if (owner == null || decision == null) return false;
+    final pending = decision.pairPrecheck;
+    if (pending == null || decision.settled) return false;
+    if (decision.bodyProofVerified) return true;
+    final bodySha = hexEncode(sha256(bodyBytes));
+    final proved = owner._finishProofSignature(
+      pending.record!,
+      pending.replayKey!,
+      pending.sigHex!,
+      pending.canonicalPrefix!,
+      bodySha,
+    );
+    if (proved) {
+      decision.bodyProofVerified = true;
+    } else {
+      // سبب الفشل الداخلي يسمى إن سُئل السطر الأمني — والسجل الذي لا
+      // يُسوَّى لا يخرج سطراً أصلاً
+      decision.pairFailure = 'signature';
+    }
+    return proved;
+  }
 }
 
 /// The refreshable verdict holder of one admission record: the projection
@@ -500,6 +559,7 @@ class _AdmissionDecision {
     this.reportOnlyLine,
     this.pairReplayKey,
     this.pairFailure,
+    this.pairPrecheck,
     this.askParent = '',
   });
 
@@ -591,6 +651,19 @@ class _AdmissionDecision {
   /// token_required alone for every invalid-proof shape. The re-check
   /// names `reused-stamp` on the replay flip.
   String? pairFailure;
+
+  /// The deferred signature half of a paired acceptance (the HTTP door,
+  /// where the body has not been read at projection time): the pre-body
+  /// checks cleared and the HMAC awaits the hash [IntakeAdmission
+  /// .provesBody] derives from the bytes that actually arrive. Null when
+  /// the proof was fully verified at projection time or never ran. Settle
+  /// refuses this record until the body proves itself.
+  final _PairCheck? pairPrecheck;
+
+  /// Whether [pairPrecheck]'s signature verified against the body bytes
+  /// the caller supplied - written by provesBody, read by settle's
+  /// refusal of an unproven deferred record.
+  bool bodyProofVerified = false;
 
   /// The parent domain the recorded question is budgeted against (empty
   /// when no parent budget is armed or no question fires) - settle stamps
@@ -1656,7 +1729,18 @@ class IntakeProtection {
 
   /// The paired token's only shape: 64 hex characters, exactly what
   /// generateBridgeToken produces - the proof's key decodes from it.
+  /// The limit is the proof's own arithmetic, not a style rule: the HMAC
+  /// key is the raw 32 token bytes decoded from that hex, so a token
+  /// outside the generator shape has no bytes a signer and a verifier
+  /// could agree on.
   static final RegExp _pairTokenHex = RegExp(r'^[0-9a-f]{64}$');
+
+  /// SHA-256 over the empty byte sequence - the body line a credential
+  /// message with no body signs. The channel admission message carries no
+  /// command, so its proof binds the empty body; the HTTP door instead
+  /// proves the bytes that actually arrive through [IntakeAdmission
+  /// .provesBody]. Lowercase hex, the same encoding every signer emits.
+  static final String blankBodySha256 = hexEncode(sha256(const <int>[]));
 
   /// The outcome of one proof verification - pure, no state touched. The
   /// internal failure name travels the muted security line only.
@@ -1668,6 +1752,7 @@ class IntakeProtection {
     String path,
     String correlationId,
     int now,
+    String? bodySha256,
   ) {
     if (raw == null || raw.isEmpty) {
       return _PairCheck.bad('missing');
@@ -1705,10 +1790,41 @@ class IntakeProtection {
       return _PairCheck.bad('reused-stamp', replay: true);
     }
     // الرسالة الموقعة بنص التصميم الحرفي — الطريقة والمسار ومعرف
-    // الارتباط تربط التوقيع بطلبه فيلا نقل توقيع صالح إلى أمر آخر
-    final canonical =
+    // الارتباط تربط التوقيع بطلبه فيلا نقل توقيع صالح إلى أمر آخر،
+    // وسطر الجسم الأخير يربطه ببايتات الجسم فيلا نقل توقيع صالح إلى
+    // جسم آخر. الجسم الحاضر تُحكَم تجزئته هنا؛ وغيابه (باب HTTP قبل
+    // القراءة) يُرجئ حكم التوقيع إلى provesBody على البايتات الواردة
+    final prefix =
         'v1\n$id\n$stampText\n${method.toUpperCase()}\n$path\n'
         '$correlationId';
+    if (bodySha256 == null) {
+      return _PairCheck.pending(record, replayKey, sigHex, prefix);
+    }
+    final proved = _finishProofSignature(
+      record,
+      replayKey,
+      sigHex,
+      prefix,
+      bodySha256,
+    );
+    if (proved) {
+      return _PairCheck.ok(record, replayKey);
+    }
+    return _PairCheck.bad('signature');
+  }
+
+  /// The signature half of one proof verification, built on the pre-body
+  /// checks [_verifyPairProof] already passed: HMAC over the canonical
+  /// text whose final line is the lowercase-hex SHA-256 of the request
+  /// body bytes. Pure - no state is touched and no replay recorded.
+  bool _finishProofSignature(
+    _PairedRecord record,
+    String replayKey,
+    String sigHex,
+    String prefix,
+    String bodySha256,
+  ) {
+    final canonical = '$prefix\n$bodySha256';
     // المفتاح بايتات التوكن الخام الاثنتان والثلاثون (hex التوكن مفكوكاً)
     // لا بايتات سلسلته السداسية — نفس ما يبنيه كود الصفحة في WebCrypto،
     // والتوكن المقترن دائما 64-hex (مولدها أو استعادتها بنفس الشكل).
@@ -1720,10 +1836,7 @@ class IntakeProtection {
       utf8.encode(canonical),
     );
     final supplied = _hexToBytes(sigHex);
-    if (supplied == null || !fixedTimeEquals(expected, supplied)) {
-      return _PairCheck.bad('signature');
-    }
-    return _PairCheck.ok(record, replayKey);
+    return supplied != null && fixedTimeEquals(expected, supplied);
   }
 
   /// Sixty-four hex characters to 32 bytes - null on anything else (the
@@ -2373,7 +2486,21 @@ class IntakeProtection {
   /// records, its replay recorded on settle. [method] and [correlationId]
   /// bind the proof to the request it signs (the canonical string carries
   /// both), so a captured proof cannot be transplanted to another verb,
-  /// path, or story.
+  /// path, or story - and [proofBodySha256] binds it to the body: the
+  /// canonical string's final line is this lowercase-hex SHA-256 of the
+  /// request body bytes.
+  ///
+  /// The body hash decides where the signature is judged. Pass it and the
+  /// whole verification completes in place - the channel admission message
+  /// (which carries no body, so it signs [IntakeProtection.blankBodySha256]),
+  /// the host feed (which signs the body it holds), and every command on a
+  /// paired channel verify this way. Leave it null and only the pre-body
+  /// checks run here (shape, id, expiry, origin, stamp, replay); the
+  /// signature half is deferred to [IntakeAdmission.provesBody] against the
+  /// bytes that actually arrive, and [IntakeAdmission.settle] refuses the
+  /// record until they prove themselves - the HTTP door, which cannot hash
+  /// a body it has not read. Neither value ever appears on the wire: the
+  /// proof's public shape stays `id.stamp.sig` under the `v1` name.
   ///
   /// [originTrust] is the grade the origin fact carries
   /// ([OriginTrustLevel]). The default keeps the HTTP contract byte-for-byte
@@ -2390,6 +2517,7 @@ class IntakeProtection {
     String? fetchDest,
     String path = '/',
     String? pairingProof,
+    String? proofBodySha256,
     String method = 'POST',
     String correlationId = '',
     bool demandCredential = false,
@@ -2415,6 +2543,7 @@ class IntakeProtection {
       fetchMode,
       fetchDest,
       pairingProof: pairingProof,
+      proofBodySha256: proofBodySha256,
       method: method,
       path: path,
       correlationId: correlationId,
@@ -2446,6 +2575,7 @@ class IntakeProtection {
     String? fetchMode,
     String? fetchDest, {
     String? pairingProof,
+    String? proofBodySha256,
     String method = 'POST',
     String path = '/',
     String correlationId = '',
@@ -2501,6 +2631,9 @@ class IntakeProtection {
     _PairCheck? proofCheck;
     var pairReplayKey = '';
     var pairFailure = '';
+    // الإثبات المُرجأ: فحوص ما قبل الجسم صحّت والتوقيع ينتظر بايتات
+    // الجسم — يُحمل على القرار كي يحكمه provesBody قبل أي تسوية
+    _PairCheck? pairPrecheck;
     _PairCheck resolveProof() {
       final existing = proofCheck;
       if (existing != null) return existing;
@@ -2512,6 +2645,7 @@ class IntakeProtection {
         path,
         correlationId,
         now,
+        proofBodySha256,
       );
       proofCheck = checked;
       return checked;
@@ -2581,6 +2715,9 @@ class IntakeProtection {
             if (proof.ok) {
               accepted = IntakeAdmissionPath.originWithPairedToken;
               pairReplayKey = proof.replayKey!;
+              // التوقيع المُرجأ: القبول مشروط ببايتات الجسم — السياق
+              // يُحمل على القرار فلا تسوية قبله
+              if (proof.pendingBody) pairPrecheck = proof;
             } else if (proof.replay) {
               rejection = const IntakeRejection(
                 403,
@@ -2652,6 +2789,9 @@ class IntakeProtection {
         if (proof.ok) {
           accepted = IntakeAdmissionPath.originWithPairedToken;
           pairReplayKey = proof.replayKey!;
+          // التوقيع المُرجأ: القبول مشروط ببايتات الجسم — السياق
+          // يُحمل على القرار فلا تسوية قبله
+          if (proof.pendingBody) pairPrecheck = proof;
         } else if (proof.replay) {
           rejection = const IntakeRejection(
             403,
@@ -2741,6 +2881,7 @@ class IntakeProtection {
       reportOnlyLine: beyond.reportOnlyLine,
       pairReplayKey: pairReplayKey.isEmpty ? null : pairReplayKey,
       pairFailure: pairFailure.isEmpty ? null : pairFailure,
+      pairPrecheck: pairPrecheck,
       askParent: beyond.askParent,
     );
   }
@@ -3882,20 +4023,52 @@ String generateBridgeToken() {
 /// The verdict of one pairing-proof verification: either the verified
 /// record with its replay key, or a named internal failure (and whether
 /// that failure is the replay shape the wire answers
-/// `pair_signature_replay` to).
+/// `pair_signature_replay` to), or the pre-body pass whose signature
+/// awaits the body bytes - the HTTP door defers that half to
+/// [IntakeAdmission.provesBody].
 class _PairCheck {
   _PairCheck.ok(_PairedRecord this.record, String this.replayKey)
     : fail = null,
+      replay = false,
+      sigHex = null,
+      canonicalPrefix = null;
+
+  /// The pre-body pass with the signature deferred: shape, id, expiry,
+  /// origin, stamp, and the replay lookup all cleared, and the signature
+  /// half waits for the body hash the caller derives from the bytes that
+  /// actually arrive. [canonicalPrefix] holds the canonical text up to
+  /// (not including) the body line.
+  _PairCheck.pending(
+    _PairedRecord this.record,
+    String this.replayKey,
+    this.sigHex,
+    this.canonicalPrefix,
+  ) : fail = null,
       replay = false;
 
   _PairCheck.bad(String this.fail, {this.replay = false})
     : record = null,
-      replayKey = null;
+      replayKey = null,
+      sigHex = null,
+      canonicalPrefix = null;
 
   final _PairedRecord? record;
   final String? replayKey;
   final String? fail;
   final bool replay;
+
+  /// The proof's signature hex on the pending variant - null otherwise.
+  final String? sigHex;
+
+  /// The canonical text through the correlation-id line on the pending
+  /// variant - the body hash line is appended at prove time. Null unless
+  /// the check is pending.
+  final String? canonicalPrefix;
+
+  /// A cleared pre-body pass whose signature still awaits its body - the
+  /// acceptance rides on [record] but settle is refused until the body
+  /// proves itself.
+  bool get pendingBody => canonicalPrefix != null;
 
   bool get ok => record != null;
 }
