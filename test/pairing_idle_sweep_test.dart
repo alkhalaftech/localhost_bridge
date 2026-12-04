@@ -10,7 +10,8 @@ import 'dart:convert';
 
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
-import 'package:localhost_bridge/src/digest.dart' show hexEncode, hmacSha256;
+import 'package:localhost_bridge/src/digest.dart'
+    show hexEncode, hmacSha256, sha256;
 
 const _t64 = 'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
 
@@ -74,7 +75,9 @@ String _fillerToken(int i) =>
 // الحقيقية (نافذة الانحراف تُقاس عليها لا على الساعة المحقونة)
 String _sign({required String token, required String pairingId}) {
   final stamp = DateTime.now().millisecondsSinceEpoch;
-  final canonical = 'v1\n$pairingId\n$stamp\nPOST\n/\n';
+  // سطر الجسم الأخير: جسم الشهادات هنا الفراغ الصامت
+  final bodySha = hexEncode(sha256(utf8.encode('')));
+  final canonical = 'v1\n$pairingId\n$stamp\nPOST\n/\n$bodySha';
   final keyBytes = [
     for (var i = 0; i + 1 < token.length; i += 2)
       int.parse(token.substring(i, i + 2), radix: 16),

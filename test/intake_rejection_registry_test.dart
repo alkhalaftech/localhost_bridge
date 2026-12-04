@@ -16,7 +16,8 @@ import 'dart:typed_data' show BytesBuilder;
 
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
-import 'package:localhost_bridge/src/digest.dart' show hexEncode, hmacSha256;
+import 'package:localhost_bridge/src/digest.dart'
+    show hexEncode, hmacSha256, sha256;
 
 const _t64 = 'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
 
@@ -641,7 +642,10 @@ List<_Scenario> _scenarios() {
       // من ساعة الجدار، والcanonical بنص التصميم، والمفتاح بايتات
       // التوكن الخام مفكوكة من الhex (النثر الحاكم للتصميم)
       final stamp = DateTime.now().millisecondsSinceEpoch;
-      final canonical = 'v1\n${out.pairingId}\n$stamp\nPOST\n/\nwalk-sig';
+      // سطر الجسم الأخير: تجزئة جسم الطلب الفعلي الذي يحمله الإرسالان
+      final bodySha = hexEncode(sha256(utf8.encode('["CMD"]')));
+      final canonical =
+          'v1\n${out.pairingId}\n$stamp\nPOST\n/\nwalk-sig\n$bodySha';
       final keyBytes = [
         for (var i = 0; i + 1 < out.token!.length; i += 2)
           int.parse(out.token!.substring(i, i + 2), radix: 16),
