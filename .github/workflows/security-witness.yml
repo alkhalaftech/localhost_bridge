@@ -55,7 +55,14 @@ jobs:
       # stays a local-run behavior of the lab itself, while a CI image
       # that lost its browsers is an environment drift this job must
       # surface as red.
+      #
+      # Stable only: the lab skips every scene below Dart 3.13, where the
+      # channel refuses to arm without a transport ceiling ("every lab
+      # scene rides the channel"), so the floor entry skips them by
+      # design and stable is the entry that proves them - the same way
+      # the browser-lab job in dart.yml runs on stable alone.
       - name: a system Chrome/Chromium on the runner image
+        if: matrix.sdk == 'stable'
         shell: bash
         run: |
           found=""
@@ -128,8 +135,14 @@ jobs:
       # line for its evidence file, and a green with a skipped scene
       # proves nothing: the gate names the scene and reads its skip
       # reason out instead of passing.
+      #
+      # Stable only: below Dart 3.13 the channel refuses to arm without a
+      # transport ceiling, so the lab skips all its scenes there by a
+      # named reason and the floor entry has no Chrome evidence to
+      # demand - stable is the entry that proves the scenes, exactly as
+      # the browser-lab job in dart.yml runs on stable alone.
       - name: the three Chrome DOM scenes ran
-        if: always()
+        if: always() && matrix.sdk == 'stable'
         shell: bash
         run: |
           gate=0
