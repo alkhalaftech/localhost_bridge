@@ -3418,6 +3418,18 @@ class LocalIntakeServer {
               return;
             }
             admission.settle();
+            // قلب التسوية يُجاب: توأم متزامن سوّى قبله فانقلب السجل
+            // إلى رفض الواقع القائم (إعادة إثبات أو حصة ممتلئة) —
+            // الحماية واحدة لا نسخة ثانية فشكل الإجابة شكل البوابة
+            // نفسه بجسم محسوم، ولا أمر ينفَّذ على سجل مرفوض
+            if (await _answerGateRejection(
+              response,
+              admission,
+              origin,
+              bodyFullyRead: true,
+            )) {
+              return;
+            }
           }
           final List<String> payloads;
           final Uint8List? binaryBytes;
@@ -3899,11 +3911,15 @@ class LocalIntakeServer {
   // وpair_signature_replay لعموم القراءة المؤهلة)، والرد على المقبس
   // الخام بنمط بقية الرفض المبكر (الجسم غير مقروء فالرد أولاً ثم
   // التفريغ المحدود بلا حجز مقعد). false يعني لا رفض فالمسار يكمل.
+  // والمسار المؤجل بعد الجسم يستدعيها بجسم محسوم [bodyFullyRead] —
+  // قلبُ التسوية (توأم متزامن سوّى قبله فانقلب السجل إلى رفض الواقع
+  // القائم) يُجاب بهذا الشكل نفسه لا أن ينفَّذ أمرُه.
   Future<bool> _answerGateRejection(
     HttpResponse response,
     IntakeAdmission admission,
     String? origin, {
     bool headOnly = false,
+    bool bodyFullyRead = false,
   }) async {
     final rejection = admission.rejection;
     if (rejection == null) {
@@ -3941,7 +3957,7 @@ class LocalIntakeServer {
       response,
       code: rejection.code,
       message: rejection.message,
-      bodyFullyRead: false,
+      bodyFullyRead: bodyFullyRead,
       headOnly: headOnly,
     );
     return true;
