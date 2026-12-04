@@ -132,6 +132,7 @@ jobs:
       # the public API, so a red matrix run names its test and its
       # numbers without opening the admin-gated job log.
       - name: test
+        id: test
         shell: bash
         run: |
           status=0
@@ -144,6 +145,18 @@ jobs:
           fi
           tail -n 25 "$RUNNER_TEMP/test_out.txt" || true
           exit "$status"
+
+      # A job stopped at its time limit never reaches the tail above, and
+      # the suite output lives in a file, so nothing would say which test
+      # was still running. When the test step did not succeed, its last
+      # lines ride as warning annotations, readable from the public API.
+      - name: suite tail when the test step did not succeed
+        if: always() && steps.test.outcome != 'success'
+        shell: bash
+        run: |
+          (tail -n 15 "$RUNNER_TEMP/test_out.txt" 2>/dev/null || true) | LC_ALL=C tr -cd '\11\12\40-\176' | while IFS= read -r line; do
+            echo "::warning title=suite tail::${line:0:200}"
+          done
 
       # How many firefox scenes actually ran on this runner, and on what
       # engine: the suite prints one LAB-FIREFOX-SESSION line per scene
