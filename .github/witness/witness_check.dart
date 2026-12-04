@@ -81,8 +81,12 @@ class RunReport {
   /// How many done events the report carried.
   int doneCount = 0;
 
-  /// What the (last) done event reported as success: true, false, or
-  /// null for a cancelled run.
+  /// What the (last) done event reported as success: true when all
+  /// tests passed, false when some failed, and null - including a
+  /// success flag that was missing outright - when the engine was
+  /// closed before the run completed. A null flag turns the verdict
+  /// red: a run that never completed cannot stand as green, even when
+  /// its red set happens to match the expected one.
   Object? doneSuccess;
 }
 
@@ -225,6 +229,8 @@ RunReport _readReport(String path) {
   }
 
   // الاتمامُ شرطُ حُكمٍ: تشغيلٌ بلا حدثِ إنهاءٍ قُطعَ قبلَ نهايتِه،
+  // وحدثُ إنهاءٍ بلا علمِ نجاحٍ يعني أنّ المحركَ أُغلقَ قبلَ إتمامِ
+  // التشغيلِ فيحمرّ الحُكمُ ولو صادفَ أنّ الحمراءَ تساوي المتوقّعَ،
   // وحدثُ إنهاءٍ يناقضُ الحمراءَ يجعلُ التقريرَ غيرَ قابلٍ للثقةِ
   // فيحمرّ الحُكمُ بتسميةِ التناقضِ.
   if (report.doneCount == 0) {
@@ -232,13 +238,17 @@ RunReport _readReport(String path) {
       'no done event in the report - the run was cut before its end',
     );
   } else {
-    if (report.doneSuccess == true && report.reds.isNotEmpty) {
+    if (report.doneSuccess is! bool) {
+      report.problems.add(
+        'the done event carries no success flag (success is null or absent) '
+        '- the engine was closed before the run completed',
+      );
+    } else if (report.doneSuccess == true && report.reds.isNotEmpty) {
       report.problems.add(
         'the done event reports success:true while ${report.reds.length} red '
         'test(s) are recorded - the done event contradicts the reds',
       );
-    }
-    if (report.doneSuccess == false && report.reds.isEmpty) {
+    } else if (report.doneSuccess == false && report.reds.isEmpty) {
       report.problems.add(
         'the done event reports success:false while no red test is recorded '
         '- the done event contradicts the absence of reds',
@@ -426,12 +436,15 @@ String _sanitizeProperty(String value) =>
 
 /// Builds one synthetic reporter file body out of the events the real
 /// runner emits: a suite, a test that passes or fails, the done event.
+/// A [doneSuccess] of null writes a done event with no success flag -
+/// what the runner emits when the engine is closed before the run
+/// completes.
 String _ndjson({
   required String suitePath,
   required String testName,
   required bool passes,
   bool emitDone = true,
-  bool doneSuccess = true,
+  bool? doneSuccess = true,
   String errorMessage = 'synthetic failure message',
 }) {
   final events = <Map<String, Object?>>[
@@ -492,10 +505,11 @@ bool _selftestCase(
   return ok;
 }
 
-/// The selftest: seven synthetic runs judged by the same reader and
+/// The selftest: eight synthetic runs judged by the same reader and
 /// judge the real verdict uses, covering a clean green, the exact
 /// expected red, the bare red, the mismatch in both directions, the cut
-/// run, the contradicting done event, and the missing file.
+/// run, the contradicting done event, the missing file, and a matching
+/// expected red under a done event whose success flag is missing.
 bool _selftest() {
   final Directory dir = Directory.systemTemp.createTempSync(
     'witness-check-selftest-',
@@ -622,6 +636,33 @@ bool _selftest() {
       null,
     );
     allOk &= _selftestCase(7, 'a missing reporter file', missing.green, false);
+
+    // 8) تشغيلٌ سليمٌ بِالحمراءِ المتوقّعةِ بالضبطِ لكنّ حدثَ إنهائِه
+    //    بلا علمِ نجاحٍ - أحمر: المحركُ أُغلقَ قبلَ إتمامِ التشغيلِ.
+    final String closedPath = write(
+      'case8.ndjson',
+      _ndjson(
+        suitePath: 'test/example_test.dart',
+        testName: 'example fails',
+        passes: false,
+        doneSuccess: null,
+      ),
+    );
+    final WitnessVerdict closed = _judge(_readReport(closedPath), <String>{
+      'test/example_test.dart | example fails',
+    });
+    final bool namedCut = closed.problems.any(
+      (String problem) =>
+          problem.contains('the engine was closed before the run completed'),
+    );
+    allOk &= _selftestCase(
+      8,
+      'a matching expected red under a done event with no success flag',
+      closed.green,
+      false,
+      detail: 'cut-run problem named: $namedCut',
+    );
+    if (!namedCut) allOk = false;
   } finally {
     try {
       dir.deleteSync(recursive: true);
