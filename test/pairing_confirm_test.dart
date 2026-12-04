@@ -399,8 +399,17 @@ void main() {
       code: '888888',
     );
     expect(secondWrong.rejection?.code, 'pair_code_invalid');
-    // ورمزه الصحيح يعمل ويُسأل ويُوافق — لا يحمل ذنب جاره
+    // ورمزه الصحيح يعمل ويُسأل ويُوافق — لا يحمل ذنب جاره: نداء المضيف
+    // مستقبَل فيقرأ الطريق الأول pending، والجواب يستكمل بتحويلٍ في
+    // طابور الأحداث (لا انتظار ساعة) قبل الإعادة التي تسلّم التوكن
     final secondOffer = pr.startPairing();
+    final parked = await pr.pair(
+      origin: 'https://second.example',
+      code: secondOffer.code,
+    );
+    expect(parked.isPending, isTrue, reason: 'the ask rides a held future');
+    held.answerAll(true);
+    await Future<void>.delayed(Duration.zero);
     final ok = await pr.pair(
       origin: 'https://second.example',
       code: secondOffer.code,
@@ -531,8 +540,11 @@ void main() {
       code: '777777',
     );
     expect(strangerSpent.rejection?.code, 'pair_budget_exceeded');
-    // وصاحب السؤال يكمل طريقه: الموافقة تصدر التوكن
+    // وصاحب السؤال يكمل طريقه: الموافقة تصدر التوكن — والجواب يستكمل
+    // بتحويلٍ في طابور الأحداث قبل الإعادة، فجسم pair المتزامن يقرأ
+    // الحالة المستكملة لا القديمة
     held.answerAll(true);
+    await Future<void>.delayed(Duration.zero);
     final done = await pr.pair(
       origin: 'https://portal.example',
       code: offer.code,
