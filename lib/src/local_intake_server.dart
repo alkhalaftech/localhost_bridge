@@ -3187,7 +3187,21 @@ class LocalIntakeServer {
         try {
           final origin = _firstHeader(request, 'Origin');
           if (request.method == 'OPTIONS') {
-            _echoCors(response, origin, admitted: admission.echoesCors);
+            // صدى الpreflight لباب الاقتران (على /pair والطبقة مسلّحة)
+            // قاعدةُ تأهيل الاقتران لا صدى القبول: الأصل الذي لم يشهد له
+            // المستضيف بعد — كسؤال الموافقة المعلّق — لا يقرأ باب
+            // الاقتران ولو كان صدى القبول يجيب preflight الخاص به. والمطفأ
+            // يبقي قاعدة القبول حرفاً كما هي فالمسار حينها ليس باب
+            // اقتران أصلاً
+            final pairingDoor =
+                protection.pairingEnabled && request.uri.path == _pairingPath;
+            _echoCors(
+              response,
+              origin,
+              admitted: pairingDoor
+                  ? protection.pairingQualified(origin)
+                  : admission.echoesCors,
+            );
             // الرد على المقبس الخام: جسم الـpreflight قد يكون معلناً وغير
             // مكتمل، والإغلاق المُدار فوقه يعلق بلا رد ولا قطع أبداً —
             // الـ204 يُكتب على المقبس المنتزع ثم تُقطع الوصلة ويُفرَّغ
@@ -3921,20 +3935,27 @@ class LocalIntakeServer {
 
   /// The pairing route handler: reads the bounded body, hands the code to
   /// the protection's gate, and answers with the bound token - or with the
-  /// gate's rejection. The reply always echoes CORS: this is the bootstrap
-  /// door - the code is the gate, not the origin, and the page cannot pair
-  /// (or learn a failure) unless the answer is readable. It never settles
-  /// a command admission (the request runs no command) and never fires the
-  /// non-root path warning (a registered route, not a stray path).
+  /// gate's rejection. The reply echoes CORS for an origin the pairing
+  /// policy qualifies, and for no one else: an unqualified requester gets
+  /// no ACAO header at all, so the browser blocks reading whatever the
+  /// door answered - the code stays the gate, but a vouched-for origin is
+  /// what makes the door readable at all, and a pairing refusal never
+  /// doubles as a discovery channel. It never settles a command admission
+  /// (the request runs no command) and never fires the non-root path
+  /// warning (a registered route, not a stray path).
   Future<void> _handlePairing(
     HttpRequest request,
     HttpResponse response,
   ) async {
+    final origin = _firstHeader(request, 'Origin');
     response.headers.set(
       'X-Correlation-Id',
       _sanitizeCorrelationId(_firstHeader(request, 'X-Correlation-Id')),
     );
-    _echoCors(response, _firstHeader(request, 'Origin'), admitted: true);
+    // الصدى للمؤهل حصرا وبقرار التأهيل نفسه قبل قراءة الجسم وحكم الرمز:
+    // غير المؤهل يُحجب حكمه كله عن المتصفح فلا يصير باب الإقلاع قناة
+    // قراءة لكل صفحة، والمؤهل يقرأ بابه كما كان
+    _echoCors(response, origin, admitted: protection.pairingQualified(origin));
     final outcome = await _readBody(request);
     if (outcome.error != null) {
       await _replyBodyError(response, outcome.error!);
@@ -3961,10 +3982,7 @@ class LocalIntakeServer {
       );
       return;
     }
-    final result = protection.pair(
-      origin: _firstHeader(request, 'Origin'),
-      code: code,
-    );
+    final result = protection.pair(origin: origin, code: code);
     final rejection = result.rejection;
     if (rejection != null) {
       final waitMs = rejection.retryAfterMs;

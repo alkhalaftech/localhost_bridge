@@ -1011,7 +1011,7 @@ class IntakeProtection {
     final key = origin == null ? '' : normalize(origin);
     // بوابة التأهيل أولاً: غير المؤهل يُجاب برمز الأصل ولا يحرق الرمز
     // ولا ميزانية الجلسة — مصدر تأهيل واحد لا اثنان
-    if (!_pairingQualified(origin)) {
+    if (!pairingQualified(origin)) {
       _noteAuthority('pairing refused: origin_not_listed', origin);
       return const PairingOutcome.rejected(
         IntakeRejection(
@@ -1293,7 +1293,7 @@ class IntakeProtection {
   /// while the local-pages option is armed, or the hardened allow-all
   /// shape. Discovery is deliberately absent: an origin whose question is
   /// still open has not been vouched for yet.
-  bool _pairingQualified(String? origin) {
+  bool pairingQualified(String? origin) {
     if (origin == null || origin.isEmpty || origin == 'null') return false;
     if (_isListed(origin)) return true;
     if (_isBridgeServed(origin)) return true;
