@@ -1738,8 +1738,9 @@ class IntakeProtection {
   /// SHA-256 over the empty byte sequence - the body line a credential
   /// message with no body signs. The channel admission message carries no
   /// command, so its proof binds the empty body; the HTTP door instead
-  /// proves the bytes that actually arrive through [IntakeAdmission
-  /// .provesBody]. Lowercase hex, the same encoding every signer emits.
+  /// proves the bytes that actually arrive through
+  /// [IntakeAdmission.provesBody]. Lowercase hex, the same encoding every
+  /// signer emits.
   static final String blankBodySha256 = hexEncode(sha256(const <int>[]));
 
   /// The outcome of one proof verification - pure, no state touched. The
