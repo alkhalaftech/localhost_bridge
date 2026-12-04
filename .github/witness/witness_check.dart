@@ -1,0 +1,658 @@
+// مُقارِنُ شاهدِ الأمن: يقرأُ ملفَّ أحداثِ JSON الذي يكتبه مُشغِّلُ
+// الاختباراتِ بـ--file-reporter=json:<مسار>، ويحكمُ على التشغيلِ:
+// يسمّيُ الاختباراتِ الحمراءَ برسائلِها، ويقارنُ مجموعةَ الحمراءَ
+// بالقائمةِ المتوقّعةِ إن حُملَت، ويحمرّ أيضًا عند عجزِ القراءةِ أو
+// انقطاعِ التشغيلِ قبلَ نهايتِه أو تناقضِ حدثِ الإنهاءِ معِ الحمراءَ.
+// الاعتمادُ هنا dart:io وdart:convert حصرًا حتى يجري السكربتُ
+// بـ`dart run` في سيرِ الشاهدِ دونَ أيِّ تبعيةٍ خارجية.
+import 'dart:convert';
+import 'dart:io';
+
+/// The ceiling on workflow annotations one verdict prints, the final
+/// verdict notice included.
+const int _maxComments = 10;
+
+/// How much of a message the log and the annotations keep.
+const int _maxMessageLength = 2000;
+
+/// The separator between the suite path and the test name in a full
+/// test name.
+const String _nameSeparator = ' | ';
+
+/// One red test as the report records it: which suite file it lives in,
+/// its full name as the start event carried it, and the message the
+/// first error event for it bore.
+class RedTest {
+  /// Creates the record for one test the report marked red.
+  RedTest({
+    required this.suitePath,
+    required this.testName,
+    required this.message,
+  });
+
+  /// The suite file path, made relative to the package root.
+  final String suitePath;
+
+  /// The full test name as the start event carried it.
+  final String testName;
+
+  /// The first error event's message, or the placeholder for a red
+  /// whose error event never arrived.
+  final String message;
+
+  /// The composite name an expected file lists this test by.
+  String get name => '$suitePath$_nameSeparator$testName';
+}
+
+/// One name read back out of an expected file, split again into its
+/// path and title parts for the annotation properties.
+class ExpectedName {
+  /// Creates the record for one expected line.
+  ExpectedName({required this.raw, required this.path, required this.testName});
+
+  /// The line exactly as the expected file carried it.
+  final String raw;
+
+  /// The suite path part, used for the `file=` property.
+  final String path;
+
+  /// The test name part, used for the `title=` property.
+  final String testName;
+}
+
+/// Everything the reader learned from one reporter file: the red tests
+/// in the order their done events arrived, the file-level problems
+/// (an unreadable file, a line that is not a JSON object, a run cut
+/// before its end, a done event contradicting the reds), and what the
+/// done event said.
+class RunReport {
+  /// Creates an empty report for one source path.
+  RunReport(this.source);
+
+  /// The reporter file this report was read from.
+  final String source;
+
+  /// The red tests, in the order their done events arrived.
+  final List<RedTest> reds = <RedTest>[];
+
+  /// File-level problems; any one of them turns the verdict red.
+  final List<String> problems = <String>[];
+
+  /// How many done events the report carried.
+  int doneCount = 0;
+
+  /// What the (last) done event reported as success: true, false, or
+  /// null for a cancelled run.
+  Object? doneSuccess;
+}
+
+/// The judged outcome of one run: green or red, and the three groups
+/// the annotations name - unexpected reds, expected names that never
+/// turned red, and expected names that did turn red.
+class WitnessVerdict {
+  /// Creates the verdict from the judged groups.
+  WitnessVerdict({
+    required this.green,
+    required this.redCount,
+    required this.expectedCount,
+    required this.problems,
+    required this.unexpectedReds,
+    required this.expectedButPassed,
+    required this.expectedAndRed,
+  });
+
+  /// Whether the run stands as green: no file-level problem, and the
+  /// red set matching the expected set exactly (or being empty when no
+  /// expected file exists).
+  final bool green;
+
+  /// How many red tests the report carried.
+  final int redCount;
+
+  /// How many names the expected file carried (zero when none exists).
+  final int expectedCount;
+
+  /// The file-level problems that forced a red verdict.
+  final List<String> problems;
+
+  /// Red tests the expected set does not name (all reds when no
+  /// expected file exists).
+  final List<RedTest> unexpectedReds;
+
+  /// Expected names that did not turn red.
+  final List<ExpectedName> expectedButPassed;
+
+  /// Expected names that turned red - the run behaving as expected.
+  final List<RedTest> expectedAndRed;
+}
+
+class _StartedTest {
+  _StartedTest({required this.suitePath, required this.testName});
+
+  final String? suitePath;
+  final String testName;
+}
+
+/// Reads one reporter file line by line: blank lines are skipped, every
+/// other line must be a JSON object or the verdict problem names the
+/// parse error. A missing or unreadable file is itself a problem - a
+/// verdict that cannot read must not pass.
+RunReport _readReport(String path) {
+  final report = RunReport(path);
+  final file = File(path);
+  if (!file.existsSync()) {
+    report.problems.add('the reporter file does not exist: $path');
+    return report;
+  }
+  final List<String> lines;
+  try {
+    lines = file.readAsLinesSync();
+  } on FileSystemException catch (e) {
+    report.problems.add('the reporter file could not be read: ${e.message}');
+    return report;
+  }
+
+  final suitePaths = <int, String>{};
+  final startedTests = <int, _StartedTest>{};
+  final errorMessages = <int, String>{};
+  var lineNumber = 0;
+  for (final line in lines) {
+    lineNumber++;
+    if (line.trim().isEmpty) continue;
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(line);
+    } on FormatException catch (e) {
+      report.problems.add('invalid JSON on line $lineNumber: ${e.message}');
+      continue;
+    }
+    if (decoded is! Map) {
+      report.problems.add('line $lineNumber is not a JSON object');
+      continue;
+    }
+    final Object? type = decoded['type'];
+    if (type == 'suite') {
+      final Object? suite = decoded['suite'];
+      if (suite is Map) {
+        final int? id = _asInt(suite['id']);
+        final Object? pathValue = suite['path'];
+        if (id != null && pathValue != null) {
+          suitePaths[id] = _relativeSuitePath(pathValue.toString());
+        }
+      }
+    } else if (type == 'testStart') {
+      final Object? test = decoded['test'];
+      if (test is Map) {
+        final int? id = _asInt(test['id']);
+        final Object? name = test['name'];
+        final int? suiteId = _asInt(test['suiteID']);
+        if (id != null && name != null) {
+          startedTests[id] = _StartedTest(
+            suitePath: suiteId != null ? suitePaths[suiteId] : null,
+            testName: name.toString(),
+          );
+        }
+      }
+    } else if (type == 'error') {
+      final int? id = _asInt(decoded['testID']);
+      final Object? error = decoded['error'];
+      if (id != null && error != null && !errorMessages.containsKey(id)) {
+        errorMessages[id] = error.toString();
+      }
+    } else if (type == 'testDone') {
+      final int? id = _asInt(decoded['testID']);
+      final Object? result = decoded['result'];
+      final bool skipped = decoded['skipped'] == true;
+      // الحمراءُ نتيجتُها failure أو error وليست متخطّاةً - ولا
+      // استثناءَ للاختبارِ المخفيّ هنا: فشلُ تحميلِ ملفٍ فشلٌ
+      // يحتسبُ كالحمراءِ سوى.
+      if (id != null &&
+          (result == 'failure' || result == 'error') &&
+          !skipped) {
+        final _StartedTest? started = startedTests[id];
+        report.reds.add(
+          RedTest(
+            suitePath: started?.suitePath ?? '<unknown suite>',
+            testName: started?.testName ?? 'test id $id',
+            message: errorMessages[id] ?? '(no error event)',
+          ),
+        );
+      }
+    } else if (type == 'done') {
+      report.doneCount++;
+      report.doneSuccess = decoded['success'];
+    }
+  }
+
+  // الاتمامُ شرطُ حُكمٍ: تشغيلٌ بلا حدثِ إنهاءٍ قُطعَ قبلَ نهايتِه،
+  // وحدثُ إنهاءٍ يناقضُ الحمراءَ يجعلُ التقريرَ غيرَ قابلٍ للثقةِ
+  // فيحمرّ الحُكمُ بتسميةِ التناقضِ.
+  if (report.doneCount == 0) {
+    report.problems.add(
+      'no done event in the report - the run was cut before its end',
+    );
+  } else {
+    if (report.doneSuccess == true && report.reds.isNotEmpty) {
+      report.problems.add(
+        'the done event reports success:true while ${report.reds.length} red '
+        'test(s) are recorded - the done event contradicts the reds',
+      );
+    }
+    if (report.doneSuccess == false && report.reds.isEmpty) {
+      report.problems.add(
+        'the done event reports success:false while no red test is recorded '
+        '- the done event contradicts the absence of reds',
+      );
+    }
+  }
+  return report;
+}
+
+/// Reads the expected file: a line that is empty or starts with the
+/// comment marker is ignored, every other line is one full test name.
+/// A missing expected file is a problem of the run, not an empty set.
+Set<String> _readExpected(String path, List<String> problems) {
+  final file = File(path);
+  if (!file.existsSync()) {
+    problems.add('the expected file does not exist: $path');
+    return <String>{};
+  }
+  final names = <String>{};
+  final List<String> lines;
+  try {
+    lines = file.readAsLinesSync();
+  } on FileSystemException catch (e) {
+    problems.add('the expected file could not be read: ${e.message}');
+    return names;
+  }
+  for (final raw in lines) {
+    final line = raw.trim();
+    if (line.isEmpty || line.startsWith('#')) continue;
+    names.add(line);
+  }
+  return names;
+}
+
+/// Splits one expected line back into its path and title parts.
+ExpectedName _parseExpectedName(String line) {
+  final int i = line.indexOf(_nameSeparator);
+  if (i < 0) {
+    return ExpectedName(raw: line, path: 'unknown', testName: line);
+  }
+  return ExpectedName(
+    raw: line,
+    path: line.substring(0, i),
+    testName: line.substring(i + _nameSeparator.length),
+  );
+}
+
+/// Judges one report against the expected set (null when no expected
+/// file exists): green means no file-level problem and the red set
+/// matching the expected set exactly - no extra red, no missing one -
+/// or an empty red set when no expected file exists.
+WitnessVerdict _judge(RunReport report, Set<String>? expected) {
+  final Set<String> redNames = report.reds.map((RedTest r) => r.name).toSet();
+  final List<RedTest> unexpectedReds;
+  final List<ExpectedName> expectedButPassed;
+  final List<RedTest> expectedAndRed;
+  if (expected == null) {
+    unexpectedReds = List<RedTest>.of(report.reds);
+    expectedAndRed = <RedTest>[];
+    expectedButPassed = <ExpectedName>[];
+  } else {
+    unexpectedReds = report.reds
+        .where((RedTest r) => !expected.contains(r.name))
+        .toList();
+    expectedButPassed = expected
+        .where((String name) => !redNames.contains(name))
+        .map(_parseExpectedName)
+        .toList();
+    expectedAndRed = report.reds
+        .where((RedTest r) => expected.contains(r.name))
+        .toList();
+  }
+  final bool setsMatch = expected == null
+      ? report.reds.isEmpty
+      : redNames.length == expected.length && redNames.containsAll(expected);
+  final bool green = report.problems.isEmpty && setsMatch;
+  return WitnessVerdict(
+    green: green,
+    redCount: report.reds.length,
+    expectedCount: expected?.length ?? 0,
+    problems: report.problems,
+    unexpectedReds: unexpectedReds,
+    expectedButPassed: expectedButPassed,
+    expectedAndRed: expectedAndRed,
+  );
+}
+
+/// Prints the plain log lines (every red named with its message, every
+/// file-level problem), then the workflow annotations: at most ten in
+/// total, the final verdict notice always last, in the order unexpected
+/// reds, expected names that passed, expected names that turned red.
+void _emit(RunReport report, WitnessVerdict verdict) {
+  for (final String problem in verdict.problems) {
+    print('witness problem: $problem');
+  }
+  for (final RedTest red in report.reds) {
+    print('red test: ${red.name} :: ${_truncate(red.message)}');
+  }
+  print(
+    'reds: ${verdict.redCount}, expected: ${verdict.expectedCount}, '
+    'verdict: ${verdict.green ? 'green' : 'red'}',
+  );
+
+  final comments = <String>[];
+  for (final String problem in verdict.problems) {
+    comments.add('::error::${_escape(_firstLine(_truncate(problem)))}');
+  }
+  for (final RedTest red in verdict.unexpectedReds) {
+    comments.add(
+      '::error file=${_sanitizeProperty(red.suitePath)},'
+      'title=${_sanitizeProperty(red.testName)}::'
+      '${_escape(_firstLine(_truncate(red.message)))}',
+    );
+  }
+  for (final ExpectedName name in verdict.expectedButPassed) {
+    comments.add(
+      '::error file=${_sanitizeProperty(name.path)},'
+      'title=${_sanitizeProperty(name.testName)}::'
+      'expected red, but it passed',
+    );
+  }
+  for (final RedTest red in verdict.expectedAndRed) {
+    comments.add(
+      '::notice file=${_sanitizeProperty(red.suitePath)},'
+      'title=${_sanitizeProperty(red.testName)}::'
+      '${_escape(_firstLine(_truncate(red.message)))}',
+    );
+  }
+  if (comments.length > _maxComments - 1) {
+    comments.removeRange(_maxComments - 1, comments.length);
+  }
+  comments.add(
+    '::notice title=witness::${verdict.redCount} red, '
+    '${verdict.expectedCount} expected, '
+    'verdict ${verdict.green ? 'green' : 'red'}',
+  );
+  for (final String comment in comments) {
+    print(comment);
+  }
+}
+
+/// True when the path is absolute on either the POSIX or the Windows
+/// spelling.
+bool _isAbsolute(String path) =>
+    path.startsWith('/') ||
+    path.startsWith('\\') ||
+    RegExp(r'^[A-Za-z]:[\\/]').hasMatch(path);
+
+/// Makes a suite path relative to the package root when it was carried
+/// absolute; a path outside the current directory stays whole, so
+/// nothing is silently renamed. Separators are normalized to the
+/// forward slash either way, so a red name matches the expected file's
+/// spelling regardless of the platform's own separator - on the
+/// workflow's Linux runners this changes nothing at all.
+String _relativeSuitePath(String path) {
+  final String normalized = path.replaceAll('\\', '/');
+  if (!_isAbsolute(path)) return normalized;
+  final String root = Directory.current.path.replaceAll('\\', '/');
+  final String prefix = root.endsWith('/') ? root : '$root/';
+  if (normalized.startsWith(prefix)) return normalized.substring(prefix.length);
+  return normalized;
+}
+
+int? _asInt(Object? value) => value is int ? value : null;
+
+String _truncate(String text) => text.length <= _maxMessageLength
+    ? text
+    : text.substring(0, _maxMessageLength);
+
+String _firstLine(String text) {
+  final int i = text.indexOf('\n');
+  return i < 0 ? text : text.substring(0, i);
+}
+
+/// Escapes an annotation body: a percent sign and a newline are the two
+/// characters the workflow command syntax reserves.
+String _escape(String body) =>
+    body.replaceAll('%', '%25').replaceAll('\n', '%0A');
+
+/// Strips the two characters an annotation property value may not carry,
+/// so a test name or a path full of colons and commas stays a valid
+/// property.
+String _sanitizeProperty(String value) =>
+    value.replaceAll(':', '').replaceAll(',', '');
+
+/// Builds one synthetic reporter file body out of the events the real
+/// runner emits: a suite, a test that passes or fails, the done event.
+String _ndjson({
+  required String suitePath,
+  required String testName,
+  required bool passes,
+  bool emitDone = true,
+  bool doneSuccess = true,
+  String errorMessage = 'synthetic failure message',
+}) {
+  final events = <Map<String, Object?>>[
+    <String, Object?>{
+      'type': 'start',
+      'protocolVersion': '0.1.1',
+      'runnerVersion': 'selftest',
+      'pid': 1,
+    },
+    <String, Object?>{
+      'type': 'suite',
+      'suite': <String, Object?>{'id': 1, 'platform': 'vm', 'path': suitePath},
+    },
+    <String, Object?>{
+      'type': 'testStart',
+      'test': <String, Object?>{
+        'id': 2,
+        'name': testName,
+        'suiteID': 1,
+        'groupIDs': <int>[],
+      },
+    },
+    if (!passes)
+      <String, Object?>{
+        'type': 'error',
+        'testID': 2,
+        'error': errorMessage,
+        'stackTrace': '',
+        'isFailure': true,
+      },
+    <String, Object?>{
+      'type': 'testDone',
+      'testID': 2,
+      'result': passes ? 'success' : 'failure',
+      'skipped': false,
+      'hidden': false,
+    },
+    if (emitDone) <String, Object?>{'type': 'done', 'success': doneSuccess},
+  ];
+  return events.map(jsonEncode).join('\n');
+}
+
+/// Reports one selftest case and its verdict, and returns whether the
+/// verdict matched the expectation.
+bool _selftestCase(
+  int number,
+  String name,
+  bool verdict,
+  bool expected, {
+  String detail = '',
+}) {
+  final bool ok = verdict == expected;
+  print(
+    'case $number $name: ${ok ? 'ok' : 'FAILED'} '
+    '(verdict ${verdict ? 'green' : 'red'}, expected ${expected ? 'green' : 'red'})',
+  );
+  if (detail.isNotEmpty) print('  $detail');
+  return ok;
+}
+
+/// The selftest: seven synthetic runs judged by the same reader and
+/// judge the real verdict uses, covering a clean green, the exact
+/// expected red, the bare red, the mismatch in both directions, the cut
+/// run, the contradicting done event, and the missing file.
+bool _selftest() {
+  final Directory dir = Directory.systemTemp.createTempSync(
+    'witness-check-selftest-',
+  );
+  var allOk = true;
+  try {
+    String write(String name, String body) {
+      final File file = File('${dir.path}${Platform.pathSeparator}$name');
+      file.writeAsStringSync(body);
+      return file.path;
+    }
+
+    // 1) تشغيلٌ نظيرٌ أخضرُ بلا ملفٍ متوقّعٍ - أخضر.
+    final String cleanPath = write(
+      'case1.ndjson',
+      _ndjson(
+        suitePath: 'test/example_test.dart',
+        testName: 'example passes',
+        passes: true,
+      ),
+    );
+    final WitnessVerdict clean = _judge(_readReport(cleanPath), null);
+    allOk &= _selftestCase(
+      1,
+      'a clean run without an expected file',
+      clean.green,
+      true,
+    );
+
+    // 2) حمراءٌ واحدةٌ يسمّيها المتوقّعُ بالضبط - أخضر.
+    final String matchedPath = write(
+      'case2.ndjson',
+      _ndjson(
+        suitePath: 'test/example_test.dart',
+        testName: 'example fails',
+        passes: false,
+        doneSuccess: false,
+      ),
+    );
+    final WitnessVerdict matched = _judge(_readReport(matchedPath), <String>{
+      'test/example_test.dart | example fails',
+    });
+    allOk &= _selftestCase(
+      2,
+      'one red exactly as expected',
+      matched.green,
+      true,
+    );
+
+    // 3) حمراءٌ بلا ملفٍ متوقّعٍ - أحمر.
+    final WitnessVerdict bare = _judge(_readReport(matchedPath), null);
+    allOk &= _selftestCase(
+      3,
+      'a red without an expected file',
+      bare.green,
+      false,
+    );
+
+    // 4) حمراءٌ واحدةٌ والمتوقّعُ يسمّي غيرَها - أحمرٌ بالسببينِ معًا.
+    final WitnessVerdict mismatched = _judge(_readReport(matchedPath), <String>{
+      'test/example_test.dart | a different test',
+    });
+    final bool namedBoth =
+        mismatched.unexpectedReds.any(
+          (RedTest r) => r.testName == 'example fails',
+        ) &&
+        mismatched.expectedButPassed.any(
+          (ExpectedName e) => e.testName == 'a different test',
+        );
+    allOk &= _selftestCase(
+      4,
+      'one red while the expected file names another',
+      mismatched.green,
+      false,
+      detail:
+          'unexpected red named: ${mismatched.unexpectedReds.isNotEmpty}, '
+          'expected-not-red named: ${mismatched.expectedButPassed.isNotEmpty} '
+          '(both required: $namedBoth)',
+    );
+    if (!namedBoth) allOk = false;
+
+    // 5) تقريرٌ بلا حدثِ إنهاءٍ - أحمر.
+    final String cutPath = write(
+      'case5.ndjson',
+      _ndjson(
+        suitePath: 'test/example_test.dart',
+        testName: 'example passes',
+        passes: true,
+        emitDone: false,
+      ),
+    );
+    final WitnessVerdict cut = _judge(_readReport(cutPath), null);
+    allOk &= _selftestCase(
+      5,
+      'a report without a done event',
+      cut.green,
+      false,
+    );
+
+    // 6) حدثُ إنهاءٍ يعلنُ النجاحَ معَ حمراءٍ - أحمر.
+    final String contradictingPath = write(
+      'case6.ndjson',
+      _ndjson(
+        suitePath: 'test/example_test.dart',
+        testName: 'example fails',
+        passes: false,
+        doneSuccess: true,
+      ),
+    );
+    final WitnessVerdict contradicting = _judge(
+      _readReport(contradictingPath),
+      <String>{'test/example_test.dart | example fails'},
+    );
+    allOk &= _selftestCase(
+      6,
+      'a done event claiming success with a red recorded',
+      contradicting.green,
+      false,
+    );
+
+    // 7) مسارُ ملفٍ غيرِ موجودٍ - أحمر.
+    final WitnessVerdict missing = _judge(
+      _readReport('${dir.path}${Platform.pathSeparator}never-created.ndjson'),
+      null,
+    );
+    allOk &= _selftestCase(7, 'a missing reporter file', missing.green, false);
+  } finally {
+    try {
+      dir.deleteSync(recursive: true);
+    } on FileSystemException {
+      // بقايا النظام المؤقت مقصودة إن فشل الحذف - لا يفسد الحكم
+    }
+  }
+  return allOk;
+}
+
+void main(List<String> arguments) {
+  if (arguments.length == 1 && arguments.first == '--selftest') {
+    exit(_selftest() ? 0 : 1);
+  }
+  if (arguments.isEmpty || arguments.length > 2) {
+    stderr.writeln(
+      'usage: dart run .github/witness/witness_check.dart <reporter-file> [expected-file]',
+    );
+    stderr.writeln(
+      '       dart run .github/witness/witness_check.dart --selftest',
+    );
+    exit(1);
+  }
+  final RunReport report = _readReport(arguments.first);
+  Set<String>? expected;
+  if (arguments.length == 2) {
+    final problems = <String>[];
+    expected = _readExpected(arguments[1], problems);
+    report.problems.addAll(problems);
+  }
+  final WitnessVerdict verdict = _judge(report, expected);
+  _emit(report, verdict);
+  exit(verdict.green ? 0 : 1);
+}
