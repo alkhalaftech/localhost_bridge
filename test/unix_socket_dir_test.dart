@@ -1,13 +1,12 @@
-// The unix socket directory option: the bridge creates its own private
-// localhost_bridge- directory inside the parent the host names, tightens
-// it to owner-only mode 0700 and verifies the actual mode before anything
-// binds, and serves the bridge.sock socket from inside it. The parent
-// gate refuses a missing path, a regular file, and a parent writable by
-// group or other that carries no sticky bit (S_ISVTX) - the /tmp shape
-// (mode 1777) and an owner-only parent (mode 0700) are accepted. A stop,
-// a pause, and a failed bind lift the socket and the private directory
-// and leave the host directory untouched, and the live socket path reads
-// from the server's unixSocketPath getter only while listening.
+// خيار مجلد مقبس يونكس: الجسر يولد بنفسه مجلداً خاصاً باسم
+// localhost_bridge- داخل الأب الذي يسميه المضيف، ويضيقه إلى المالك
+// وحده (0700) ويتحقق من الصلاحية الفعلية قبل أي ربط، ويخدم مقبس
+// bridge.sock من داخله. بوابة الأب ترفض المسار الغائب والملف العادي
+// والأب القابل للكتابة لغير مالكه بلا بت الالتصاق (S_ISVTX) — شكل
+// ‎/tmp المشترك (1777) والأب للمالك وحده (0700) يُقبلان. والإيقاف
+// والتوقيف المؤقت وفشل الربط ترفع المقبس والمجلد الخاص ولا تلمس مجلد
+// المضيف، والمسار الحي يُقرأ من الـgetter المنشور unixSocketPath على
+// الخادم أثناء الاستماع حصراً.
 import 'dart:io';
 
 import 'package:localhost_bridge/localhost_bridge.dart';
@@ -312,8 +311,12 @@ void main() {
         );
         expect(fileSrv.isListening, isFalse);
         // الحالة المضادة بالشكل نفسه وعلى المسار نفسه: الملف يستبدل
-        // بمجلد حقيقي فيعبر البوابة والبدء يعمل
+        // بمجلد حقيقي للمالك وحده فيعبر البوابة والبدء يعمل — والتضييق
+        // الصريح متعمّد: توليد المنصة يتبع umask البيئة فقد يولد 0777
+        // فيرفضه البوابة مشروعاً فيسقط الشاهدُ المضادُ لا بسبب العلة
         File(filePath).deleteSync();
+        await Directory(filePath).create();
+        await Process.run('/bin/chmod', <String>['700', filePath]);
         final serving = await _startServer('ussd-shape-ok', filePath);
         final servingPath = serving.unixSocketPath!;
         expect(
