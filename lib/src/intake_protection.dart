@@ -809,8 +809,11 @@ class IntakeProtection {
   /// [_tokenGuessBudget] is wrong attempts per this window.
   static const _tokenBudgetWindowMs = 60_000;
 
-  /// The length floor a configured bridge token must meet (UTF-8 bytes):
-  /// update() refuses anything shorter - see the guard there.
+  /// The length floor of a legitimate bridge token (UTF-8 bytes): a SAVED
+  /// token below it boots inert in [updateFromSaved] (fail-closed with one
+  /// warning) and [restorePairedOrigin] refuses one at restore time.
+  /// [update] itself no longer measures length - its 64-hex shape check
+  /// subsumes the floor, since the generator's output is exactly 64 bytes.
   static const _minTokenBytes = 32;
 
   /// The character-diversity floor a configured token must meet: below it
@@ -825,13 +828,13 @@ class IntakeProtection {
 
   /// The `X-Bridge-Token` header length cap the intake enforces on the
   /// wire, in UTF-8 bytes: the same number the server's token-length gate
-  /// refuses with `400 token_too_long` before any comparison. update()
-  /// refuses a configured token over this ceiling with the same number,
-  /// so a correct token that every request would reject at the gate can
-  /// never sit configured silently - the constant-time comparison would
-  /// never see it. One constant, both sides of the wire. The value is
-  /// internal, the name public, so a host configuring tokens can read the
-  /// ceiling it must stay under.
+  /// refuses with `400 token_too_long` before any comparison. The 64-hex
+  /// shape [update] requires sits far below this ceiling, so a generator
+  /// token can never trip the wire gate, and a configured token over the
+  /// ceiling is unreachable by construction (updateFromSaved still boots
+  /// such a legacy save inert with its own warning). One constant, both
+  /// sides of the wire. The value is internal, the name public, so a host
+  /// configuring tokens can read the ceiling it must stay under.
   static const maxBridgeTokenHeaderBytes = 1024;
   final Queue<int> _anonTokenMisses = Queue<int>();
 
@@ -1565,20 +1568,24 @@ class IntakeProtection {
   /// or empty call touches no origin decision (persisting decisions across
   /// sessions is the host's business).
   ///
-  /// Throws [ArgumentError] for a configured token below the length floor
-  /// of 32 UTF-8 bytes, or over the [maxBridgeTokenHeaderBytes] header cap
-  /// the intake enforces on the wire (such a token would be refused by
-  /// every request before any comparison - a correct secret that can
-  /// never match must not sit configured silently), BEFORE anything is
+  /// Throws [ArgumentError] for a token the call passes explicitly unless
+  /// it is in the exact shape [generateBridgeToken] produces: exactly 64
+  /// lowercase hex characters. That shape is the whole admission contract
+  /// - the paired-proof machinery derives its signing key from those 32
+  /// bytes - so a token of any other shape (a human password, a base64
+  /// string, a different length) could never match a request and must not
+  /// sit configured silently. The refusal happens BEFORE anything is
   /// applied, so a host that catches the error keeps its previous
   /// protection state untouched.
-  /// The character-diversity floor refuses the same way, for a token the
-  /// call passes explicitly; a token INHERITED from the current state
-  /// (a policy-only call) is exempt - it is the same legitimately saved
-  /// state [updateFromSaved] loads with a rotation warning, and refusing
-  /// it here would lock a host out of every policy update until it
-  /// rotated the key.
-  /// The error names the offending length, never the token itself.
+  /// On top of the shape sits the character-diversity floor (8 distinct
+  /// characters): a 64-hex token drawn from a handful of symbols is still
+  /// guessable at a glance. A token INHERITED from the current state (a
+  /// policy-only call) is exempt from both - it is the same legitimately
+  /// saved state [updateFromSaved] loads with a rotation warning, and
+  /// refusing it here would lock a host out of every policy update until
+  /// it rotated the key.
+  /// The error names the offending length, never the token itself, and
+  /// names [generateBridgeToken] as the replacement.
   /// The policy's numbers are validated the same way and at the same point:
   /// a negative quota and a non-positive ask timeout are configuration
   /// mistakes that must surface at setup, never as mystery rejects or
@@ -1589,55 +1596,43 @@ class IntakeProtection {
     final effectivePolicy = policy ?? _policy;
     final effectiveToken = token ?? _token;
     _validatePolicyNumbers(effectivePolicy);
-    // القصير قابل للتخمين — رفض وقت الإعداد لا تحذير يمر: طبقة أسرار
-    // مسرحية أسوأ من غيابها. الفحص قبل _apply كي يكون الرمي بلا أثر
-    // جانبي — من يلتقطه يبقى على حالته السابقة لا على طبقة خاملة
-    final tokenBytes = utf8.encode(effectiveToken.trim()).length;
-    if (tokenBytes > 0 && tokenBytes < _minTokenBytes) {
-      throw ArgumentError.value(
-        tokenBytes,
-        'token',
-        'is $tokenBytes bytes (UTF-8) - a bridge token needs at least '
-            '$_minTokenBytes random bytes (generateBridgeToken produces one); '
-            'a short token is guessable from a web page',
-      );
-    }
-    // سقف ترويسة التوكن: توكن مضبوط فوق ما تقبله الترويسة على السلك
-    // يستحيل مطابقته — كل طلب حامل له يُرد token_too_long قبل أي
-    // مقارنة فيظل سرٌّ صحيح منضبطاً بلا أثر (نقض عملي لـ«الصحيح لا
-    // يُرفض أبداً»). الرفض وقت الإعداد بلا أثر جانبي كأخويه، والرسالة
-    // تسمي البديل
-    if (tokenBytes > maxBridgeTokenHeaderBytes) {
-      throw ArgumentError.value(
-        tokenBytes,
-        'token',
-        'is $tokenBytes bytes (UTF-8) - over the '
-            '$maxBridgeTokenHeaderBytes-byte header cap the intake '
-            'enforces on the wire (token_too_long), so no request could '
-            'ever match it; use generateBridgeToken, whose tokens sit '
-            'far below the cap',
-      );
-    }
-    // فحص التنوع فوق أرضية الطول: توكن متطابق المحارف أو فقيرها قابل
-    // للتخمين بنظرة واحدة — الرفض وقت الإعداد بلا أثر جانبي كأخيه
-    // الطولي، والرمي قبل _apply فمن يلتقطه يبقى على حالته السابقة.
-    // والأرضية على المُمرَّر صراحةً حصراً: التوكن الموروث (استدعاء بلا
-    // token على كائن أُقلع من حالة محفوظة شرعية) هو ذاته ما أعفاها
-    // updateFromSaved من الرفض عند الإقلاع بتحذير تدوير — ورفُضه هنا
-    // كان يحبس المضيف خارج كل تحديث سياسة حتى يدوّر المفتاح، فينقلب
-    // الإعفاء المعلن فخاً صامتاً
-    final distinctChars = effectiveToken.trim().runes.toSet().length;
+    // فحص الشكل للمُمرَّر صراحةً حصراً: ناتج المولد وحده يُقبل (64 محرفاً
+    // hex صغيراً) لأن الطبقة كلها — مفتاح توقيع الإثبات المقترن — تُشتق
+    // من بايتاته الـ32، فتوكن بغير الشكل يستحيل أن يطابق طلباً مهما
+    // طال. الفراغ الصريح يبقى إطفاء الطبقة، والموروث (استدعاء بلا token
+    // على كائن أُقلع من حالة محفوظة شرعية) معفى كذلك: رفُضه كان يحبس
+    // المضيف خارج كل تحديث سياسة حتى يدوّر المفتاح. الرمي قبل _apply
+    // بلا أثر جانبي — من يلتقطه يبقى على حالته السابق لا على طبقة
+    // خاملة، والرسالة تسمي الطول والمولد ولا تحمل التوكن نفسه
+    final trimmedToken = effectiveToken.trim();
+    final tokenBytes = utf8.encode(trimmedToken).length;
     if (token != null &&
-        tokenBytes >= _minTokenBytes &&
-        distinctChars < _minTokenDistinctChars) {
+        tokenBytes > 0 &&
+        !_pairTokenHex.hasMatch(trimmedToken)) {
       throw ArgumentError.value(
-        distinctChars,
+        tokenBytes,
         'token',
-        'has only $distinctChars distinct characters - a token this '
-            'repetitive is guessable at a glance; use generateBridgeToken '
-            'or another random source (the floor is '
-            '$_minTokenDistinctChars distinct characters)',
+        'is $tokenBytes bytes (UTF-8), which is not the 64-hex shape '
+            'generateBridgeToken produces (exactly 64 lowercase hex '
+            'characters); use generateBridgeToken',
       );
+    }
+    // أرضية التنوع فوق الشكل باقية على المُمرَّر صراحةً: توكن 64-hex
+    // مرسوم من حفنة محارف متطابقة يمرّ الشكل ويبقى قابلاً للتخمين بنظرة
+    // واحدة — الرفض وقت الإعداد برسالتها القائمة وبلا أثر جانبي كأخيه
+    // الشكلي. والفراغ الصريح يعبر من هنا أيضاً (لا محارف يُحتسب تنوعها)
+    if (token != null && tokenBytes > 0) {
+      final distinctChars = trimmedToken.runes.toSet().length;
+      if (distinctChars < _minTokenDistinctChars) {
+        throw ArgumentError.value(
+          distinctChars,
+          'token',
+          'has only $distinctChars distinct characters - a token this '
+              'repetitive is guessable at a glance; use generateBridgeToken '
+              'or another random source (the floor is '
+              '$_minTokenDistinctChars distinct characters)',
+        );
+      }
     }
     _apply(policy: effectivePolicy, token: effectiveToken);
     _warnDeadAllowlistEntries();
@@ -1881,6 +1876,14 @@ class IntakeProtection {
   /// (fail-closed) with one security warning naming the rotation path;
   /// updateFromSaved never throws.
   ///
+  /// A saved token inside that length window whose value is not a fresh
+  /// [generateBridgeToken] output (not 64 lowercase hex characters, or
+  /// below the character-diversity floor) stays ACTIVE exactly as it was
+  /// saved - an upgrade must never switch a working host's token layer
+  /// off - and loads with one security rotation warning; [update] now
+  /// refuses such tokens at set time, so the warning names the one path
+  /// forward: rotate with [generateBridgeToken].
+  ///
   /// Kept for hosts until the planned removal: the policy objects are the
   /// single shape now, and [update] validates at set time instead of
   /// landing a corrupt saved value on a silent fallback.
@@ -1938,20 +1941,26 @@ class IntakeProtection {
         category: BridgeCategory.security,
       );
     }
-    // فحص التنوع لا يرفض الحالة المحفوظة الشرعية عند الترقية: توكن محفوظ
-    // طويل لكن فقير التنوع يبقى عاملاً كما أُقلع من الإصدار السابق —
-    // تحذير واحد يسمي الضعف والتدوير، والرفض وقت الضبط في update() حصراً.
-    // والتوكن المُطفأ طولاً (قصير أو فوق السقف) لا يعود من فحص التنوع:
-    // عيبه الطولي قال تحذيره فلا تحذير ثانٍ يوهم بعيبين
-    final savedDistinct = effectiveToken.trim().runes.toSet().length;
+    // تحذير التدوير لكل محفوظ داخل النافذة وبغير شكل المولد: الحالة
+    // الشرعية من إصدار سابق تبقى عاملة (لا رفض عند الإقلاع فلا يتعطل
+    // مضيف بعد الترقية) بتحذير واحد يسمي التدوير. تعميم أرضية التنوع
+    // القائمة: من كان يُحذَّر لفقر التنوع يُحذَّر الآن لغير الشكل
+    // أيضاً، والأرضية باقية ضمن الشرط ذاته (توكن مطابق للطول والhex
+    // لكن فقير المحارف يبقى يقول تحذيره). والمُطفأ طولاً (قصير أو فوق
+    // السقف) لا يعود من هنا: عيبه الطولي قال تحذيره فلا تحذير ثانٍ
+    // يوهم بعيبين
+    final savedTrimmed = effectiveToken.trim();
+    final savedDistinct = savedTrimmed.runes.toSet().length;
     if (savedTokenBytes >= _minTokenBytes &&
         savedTokenBytes <= maxBridgeTokenHeaderBytes &&
-        savedDistinct < _minTokenDistinctChars) {
+        (!_pairTokenHex.hasMatch(savedTrimmed) ||
+            savedDistinct < _minTokenDistinctChars)) {
       _tel?.warn(
-        'saved bridge token has only $savedDistinct distinct characters '
-        '(the floor is $_minTokenDistinctChars) and stays active - rotate '
-        'it with generateBridgeToken; update() now refuses such tokens at '
-        'set time',
+        'saved bridge token is not a fresh generateBridgeToken output '
+        '(64 lowercase hex characters with at least '
+        '$_minTokenDistinctChars distinct characters) and stays active - '
+        'rotate it with generateBridgeToken; update() now refuses such '
+        'tokens at set time',
         category: BridgeCategory.security,
       );
     }

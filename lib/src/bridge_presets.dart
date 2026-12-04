@@ -39,10 +39,12 @@ import 'intake_protection.dart';
 ///   token. This is the preset a mobile host starts from: pair the
 ///   pages it serves, list any external origins beside them.
 ///
-/// Token validation is the standing one: a token below the 32-byte floor,
-/// over the header cap, or too low in character diversity throws
-/// [ArgumentError] at build time - a preset never arms a token the wire
-/// would refuse.
+/// Token validation is the standing one: only a token in the exact shape
+/// [generateBridgeToken] produces - 64 lowercase hex characters, plus the
+/// character-diversity floor - builds a preset; anything else throws
+/// [ArgumentError] at build time - a preset never arms a token the
+/// pairing proofs could not derive a key from. Generate the token with
+/// [generateBridgeToken] and the call always passes.
 abstract final class BridgePresets {
   /// The closed preset - the literal closed shape. The policy is the
   /// default [OriginPolicy]: an empty `allowed` list, no allow-all, no
@@ -68,10 +70,12 @@ abstract final class BridgePresets {
 
   /// The token-only preset - the origin policy stays the closed shape and
   /// [token] is the one door: a correct `X-Bridge-Token` admits a
-  /// headerless client on its own; every origin path refuses. The policy
-  /// is the default [OriginPolicy] with `requireOriginWithToken` off (the
-  /// token crosses through its independent path, not through the
-  /// combined requirement), and pairing sits disarmed.
+  /// headerless client on its own; every origin path refuses. Pass a
+  /// [generateBridgeToken] output - the class doc names the one shape
+  /// that builds. The policy is the default [OriginPolicy] with
+  /// `requireOriginWithToken` off (the token crosses through its
+  /// independent path, not through the combined requirement), and pairing
+  /// sits disarmed.
   static IntakeProtection tokenOnly({
     required String token,
     BridgeTelemetry? telemetry,
@@ -87,7 +91,8 @@ abstract final class BridgePresets {
   /// code, the page pairs at `POST /pair`, and the issued origin-bound
   /// token signs every request afterwards. The shared [token] is the
   /// bridge secret the proofs derive from and the direct path for
-  /// clients that carry origin plus token together.
+  /// clients that carry origin plus token together - pass a
+  /// [generateBridgeToken] output, the only shape that builds.
   static IntakeProtection mobile({
     required String token,
     List<String> origins = const [],

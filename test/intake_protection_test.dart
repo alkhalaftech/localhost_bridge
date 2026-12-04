@@ -563,18 +563,52 @@ void main() {
     );
 
     test(
-      'correct tokens from 64 to 300 chars pass — full-length comparison',
+      'the configured generator token compares in full: correct passes, wrong at the first or last byte or in length fails',
       () async {
-        for (final len in [64, 128, 256, 300]) {
-          final token = List.generate(len, (i) => 't${i % 10}').join();
-          final p = IntakeProtection()
-            ..update(policy: const OriginPolicy(), token: token);
-          expect(
-            await p.check(origin: null, bridgeToken: token),
-            isNull,
-            reason: 'a correct token of length $len must be accepted',
-          );
-        }
+        // السر المضبوط شكله واحد (64 محرفاً hex): أطوال الإعداد الأخرى
+        // لم تعد قابلة للضبط — شهود الرفض في عقد الشكل، والشاهد هنا عن
+        // المقارنة الكاملة على السر الشرعي
+        final token =
+            'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
+        final p = IntakeProtection()
+          ..update(policy: const OriginPolicy(), token: token);
+        expect(
+          await p.check(origin: null, bridgeToken: token),
+          isNull,
+          reason: 'the correct token must be accepted',
+        );
+        final wrongFirst =
+            '${token[0] == '9' ? '0' : '9'}${token.substring(1)}';
+        expect(
+          await p.check(origin: null, bridgeToken: wrongFirst),
+          isNotNull,
+          reason: 'a difference at the first byte is caught',
+        );
+        final last = token.substring(token.length - 1);
+        final wrongLast =
+            '${token.substring(0, token.length - 1)}${last == 'z' ? 'y' : 'z'}';
+        expect(
+          await p.check(origin: null, bridgeToken: wrongLast),
+          isNotNull,
+          reason: 'a difference at the last byte is caught',
+        );
+        expect(
+          await p.check(origin: null, bridgeToken: '$token-tail'),
+          isNotNull,
+          reason:
+              'a longer token with a correct prefix is caught by the '
+              'length term and its extra bytes',
+        );
+        expect(
+          await p.check(
+            origin: null,
+            bridgeToken: token.substring(0, token.length - 1),
+          ),
+          isNotNull,
+          reason:
+              'a shorter token with a correct prefix is caught by the '
+              'length term',
+        );
       },
     );
 
@@ -607,17 +641,27 @@ void main() {
 
   group('token length guard', () {
     test(
-      'over-pad warning never rejects; the whole token is still compared',
+      'the over-pad warning fires for an inherited legacy token and never rejects; the whole token is still compared',
       () async {
         final rec = _Rec();
         final p = IntakeProtection(telemetry: rec);
-        // 300 بايتاً فوق الحشوة بتنوّع يمر فحص التنوع — الشاهد هنا عن
-        // الطول والتحذير لا عن التنوع
+        // السر المضبوط شكله واحد (64 محرفاً hex) فالأطوال فوق الحشوة
+        // لم تعد تصل عبر الإعداد — طريق التوكن الطويل الوحيد الباقي هو
+        // الحالة المحفوظة من إصدار سابق: تُقلع من الإقلاع عاملة بتحذير
+        // تدوير، ثم يحذرها update() بلا token فوق الحشوة ويبقى الكل
+        // يقارن ولا يرفض
         final overPadToken = List.generate(
           300,
           (i) => '0123456789abcdef'[i % 16],
         ).join();
-        p.update(token: overPadToken);
+        p.updateFromSaved(savedMode: 'token', token: overPadToken);
+        // الإقلاع لا يرمي ولا يطفئ: التوكن الطويل المحفوظ باقٍ عاملاً
+        expect(
+          await p.check(origin: null, bridgeToken: overPadToken),
+          isNull,
+          reason: 'the legacy long secret stays active after the boot',
+        );
+        p.update(policy: const OriginPolicy());
         final overWarn = rec.warns
             .where((w) => w.contains('exceeds the'))
             .join(' ');
@@ -1620,7 +1664,9 @@ void main() {
       expect(
         () => IntakeProtection(telemetry: rec)..update(token: 'short-8'),
         throwsArgumentError,
-        reason: 'the guessing floor is a configuration error, not a warning',
+        reason:
+            'a token outside the generator shape is a configuration '
+            'error, not a warning',
       );
     });
 
@@ -1741,10 +1787,12 @@ void main() {
     );
   });
 
-  group('short token refusal: configuration error, inert at boot', () {
-    // التوكن القصير قابل للتخمين من صفحة ويب، فالطبقة إما كاملة أو
-    // غير موجودة: الرفض وقت الإعداد لا تحذير يمر، والإقلاع لا ينهار
-    test('update() throws for a token below 32 bytes instead of warning', () {
+  group('token refusal at set time: configuration error, inert at boot', () {
+    // التوكن بغير شكل المولد قابل للتخمين أو مستحيل المطابقة، فالطبقة
+    // إما كاملة أو غير موجودة: الرفض وقت الإعداد لا تحذير يمر، والإقلاع
+    // لا ينهار
+    test('update() throws for a token outside the generator shape instead of '
+        'warning', () {
       final p = IntakeProtection(telemetry: _Rec());
       expect(
         () => p.update(token: 'SHORT'),
@@ -1753,7 +1801,7 @@ void main() {
       );
     });
 
-    test('the short-token error names the length, never the token itself', () {
+    test('the shape error names the length, never the token itself', () {
       final p = IntakeProtection(telemetry: _Rec());
       Object? caught;
       try {
@@ -1764,7 +1812,7 @@ void main() {
       expect(
         caught,
         isArgumentError,
-        reason: 'the floor is still a configuration error',
+        reason: 'the shape is still a configuration error',
       );
       expect(
         caught.toString(),
@@ -1829,7 +1877,7 @@ void main() {
       final t64 =
           'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
       final other64 =
-          'b7e2d5f8a3c1e9046f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7a3f1c52e94b7d0';
+          'b7e2d5f8a3c1e9046f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7a3f1c52e94b7d0e4';
       final p = IntakeProtection()
         ..update(
           policy: const OriginPolicy(allowed: ['https://portal.example']),

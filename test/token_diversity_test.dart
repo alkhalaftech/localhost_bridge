@@ -1,10 +1,13 @@
-// شاهد فحص تنوع التوكن في update(): أرضية الطول البالغة 32 بايتاً
-// باقية، وفوقها فحص تنوع المحارف — التوكن فقير التنوع (أقل من ثمانية
-// محارف مختلفة، كثلاثين مثلاً متطابقة) يُرمى ArgumentError وقت الإعداد
-// لا تحذيراً يمر، ورمي الإعداد بلا أثر جانبي فمن يلتقطه يبقى على حالته
-// السابق. ناتج المولّد يمر دائماً (ألف توكن مولد كلها تعبر)، والحالة
-// المحفوظة الشرعية عند الترقية لا تُرفض في updateFromSaved — تحذير
-// واحد يسمي التدوير ويبقى التوكن عاملاً.
+// شاهد أرضية تنوع التوكن فوق فحص الشكل في update(): الشكل (64 محرفاً
+// hex صغيراً) بوابة القبول الأولى، وفوقها باقية أرضية الثمانية محارف
+// مختلفة — توكن مطابق للشكل ومرسوم من حفنة محارف (كأربعة وستين 'a'
+// متتالية) يُرمى ArgumentError وقت الإعداد لا تحذيراً يمر، والرمي بلا
+// أثر جانبي فمن يلتقطه يبقى على حالته السابق. ناتج المولد يعبر دائماً
+// (سحبه العشوائي عملياً لا ينزل تحت خمسة عشر محارفاً مختلفاً)،
+// والحالة المحفوظة الشرعية عند الترقية لا تُرفض في updateFromSaved —
+// تحذير تدوير واحد يسمي المولد ويبقى التوكن عاملاً، والتوكن الموروث
+// (استدعاء بلا token) معفى من الأرضية فلا يُحبس المضيف خارج كل تحديث
+// سياسة.
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
 
@@ -42,54 +45,61 @@ class _Rec extends BridgeTelemetry {
 }
 
 void main() {
-  test('update() throws for 32 identical bytes', () {
-    final p = IntakeProtection();
-    expect(
-      () => p.update(token: 'a' * 32),
-      throwsArgumentError,
-      reason: 'a repeated-character token is guessable at a glance',
-    );
-    // والرمي بلا أثر: التقاطه يبقى على الحالة السابقة (لا طبقة نصف حية)
-    expect(p.policy, const OriginPolicy());
-  });
-
-  test('update() throws for a two-character token', () {
-    final p = IntakeProtection();
-    expect(() => p.update(token: 'ab'), throwsArgumentError);
-  });
+  test(
+    'update() throws for a generator-shaped token below the diversity floor',
+    () {
+      final p = IntakeProtection();
+      expect(
+        () => p.update(token: 'a' * 64),
+        throwsArgumentError,
+        reason:
+            'the token matches the 64-hex shape, yet a repeated-character '
+            'secret is guessable at a glance',
+      );
+      // والرمي بلا أثر: التقاطه يبقى على الحالة السابقة (لا طبقة نصف حية)
+      expect(p.policy, const OriginPolicy());
+    },
+  );
 
   test('the diversity error names the distinct-character floor', () {
     final p = IntakeProtection();
     Object? caught;
     try {
-      p.update(token: 'a' * 32);
+      p.update(token: 'a' * 64);
     } catch (e) {
       caught = e;
     }
     expect(caught, isArgumentError);
     expect('$caught', contains('distinct'));
+    // والأرضية فوق الشكل لا قبله: توكن بغير الشكل يُرد برسالة الشكل
+    // قبل أن تُحتسب محارفه أصلاً
+    Object? shapeCaught;
+    try {
+      p.update(token: 'x' * 64);
+    } catch (e) {
+      shapeCaught = e;
+    }
+    expect('$shapeCaught', isNot(contains('distinct')));
+    expect('$shapeCaught', contains('64-hex shape'));
   });
 
-  test('seven distinct characters throw; exactly eight pass', () {
+  test('seven distinct hex characters throw; exactly eight pass', () {
     final p = IntakeProtection();
+    // سبعة محارف مختلفة داخل الشكل نفسه: 58 'a' ثم bcdef0 — مطابق
+    // للشكل وفاق الأرضية بمحرف واحد
     expect(
-      () => p.update(token: 'abcdefg' * 10),
+      () => p.update(token: 'a' * 58 + 'bcdef0'),
       throwsArgumentError,
       reason: 'seven distinct characters sit below the floor',
     );
-    final atFloor = IntakeProtection()..update(token: 'abcdefgh' * 8);
+    final atFloor = IntakeProtection()..update(token: 'a' * 57 + 'bcdef01');
     // والطبقة الفعالة عند الأرضية بالضبط: التوكن الصحيح يعبر
     expect(atFloor.policy, const OriginPolicy());
-  });
-
-  test('one thousand generated tokens all pass update()', () {
-    final p = IntakeProtection();
-    for (var i = 0; i < 1000; i++) {
-      p.update(token: generateBridgeToken());
-    }
-    // والمولد نفسه على شكله الموثق: 64 محرفاً hex — الحارس المجاور له
-    // في bridge_token_test يثبت الشكل والتميز الزوجي
-    expect(p.policy, const OriginPolicy());
+    expect(
+      atFloor.check(origin: null, bridgeToken: 'a' * 57 + 'bcdef01'),
+      completion(isNull),
+      reason: 'exactly eight distinct characters pass the floor',
+    );
   });
 
   test('updateFromSaved keeps a legitimate saved low-diversity token active '
@@ -114,8 +124,8 @@ void main() {
   test('a policy update on the same object keeps the inherited saved token '
       'working - the diversity floor never locks the host out of updates', () {
     // السلسلة الحية كاملة على الكائن نفسه: إقلاع من حالة محفوظة بتوكن
-    // طويل فقير التنوع (يُقبل بتحذير تدوير)، ثم update() سياسةً بلا
-    // token — التوكن الموروث معفى من أرضية التنوع فلا يرمي الخطأ،
+    // مطابق للشكل فقير التنوع (يُقبل بتحذير تدوير)، ثم update() سياسةً
+    // بلا token — التوكن الموروث معفى من الأرضية فلا يرمي الخطأ،
     // والطبقة باقية فعالة بعده: من يعفي الإقلاع لا يحبس التحديث
     final rec = _Rec();
     final p = IntakeProtection(telemetry: rec)

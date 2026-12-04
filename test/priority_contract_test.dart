@@ -1122,46 +1122,46 @@ void main() {
 
   group('token — comparison length witnesses', () {
     test(
-      'lengths 32/255/256/257: correct accepted, wrong rejected at each',
+      'the configured generator token: correct accepted, wrong rejected at the first byte, past the pad, and short of the secret',
       () async {
-        // ما دون 32 بايتا لم يعد قابلا للضبط أصلا — شهود الرفض في
-        // عقد الإعداد، وهنا عقود المقارنة للأطوال المسموحة
-        for (final len in [32, 255, 256, 257]) {
-          final token = List.generate(len, (i) => '${i % 10}').join();
-          final p = IntakeProtection()
-            ..update(policy: const OriginPolicy(), token: token);
-          expect(
-            await p.check(origin: null, bridgeToken: token),
-            isNull,
-            reason:
-                'a correct token of length $len passes through the comparison pad',
-          );
-          // الفرق داخل نافذة المقارنة (البايت الأول) — يرفض دائما
-          final wrong = (token[0] == '9' ? '0' : '9') + token.substring(1);
-          expect(
-            await p.check(origin: 'https://w.example', bridgeToken: wrong),
-            isNotNull,
-            reason:
-                'a wrong token of length $len is rejected (a difference inside the pad)',
-          );
-          // العقد: المقارنة تغطي أطول الطرفين كاملا — الفرق بعد البايت
-          // 256 يُقارن ويرفض (كان حد الحشوة يمرر صحيح-البادئة فقط)
-          if (len > 256) {
-            final beyond = '${token.substring(0, 256)}z';
-            expect(
-              await p.check(origin: null, bridgeToken: beyond),
-              isNotNull,
-              reason:
-                  'a difference past 256 is compared - a correct-prefix token is rejected',
-            );
-          }
-        }
-        // المحارف متعددة البايت: بايتاتها هي التي تُحسب — عشرة محارف
-        // عربية مختلفة (كل محرف 2 بايت) فيعبر فحص التنوع ويبقى الشاهد
-        // عن البايتات لا المحارف
-        final arabic = 'سشصضطظعغفق' * 4; // 40 محرفاً × 2 بايت
-        final p = IntakeProtection()..update(token: arabic);
-        expect(await p.check(origin: null, bridgeToken: arabic), isNull);
+        // السر المضبوط شكله واحد (64 محرفاً hex): ما دون 32 بايتاً وفوق
+        // سقف الترويسة وأطوال غير الشكل لم تعد قابلة للضبط أصلا — شهود
+        // رفض الإعداد في عقد الشكل، وهنا عقود المقارنة على السر الشرعي
+        // الوحيد وعلى المُرسَل بأطواله المختلفة
+        final token =
+            'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
+        final p = IntakeProtection()
+          ..update(policy: const OriginPolicy(), token: token);
+        expect(
+          await p.check(origin: null, bridgeToken: token),
+          isNull,
+          reason:
+              'the correct generator secret passes through the comparison pad',
+        );
+        // الفرق داخل نافذة المقارنة (البايت الأول) — يرفض دائما
+        final wrong = (token[0] == '9' ? '0' : '9') + token.substring(1);
+        expect(
+          await p.check(origin: 'https://w.example', bridgeToken: wrong),
+          isNotNull,
+          reason: 'a wrong token is rejected (a difference inside the pad)',
+        );
+        // العقد: المقارنة تغطي أطول الطرفين كاملا — بادئة صحيحة بغير
+        // السر فوق حشوة المقارنة لا تعبر، وبايتاتها الزائدة تُطوى في
+        // المُركِم
+        final beyond = '$token${'q' * 200}z';
+        expect(
+          await p.check(origin: null, bridgeToken: beyond),
+          isNotNull,
+          reason:
+              'a correct-prefix token longer than the pad is rejected - '
+              'the extra bytes are compared',
+        );
+        // وأقصر من السر ببادئة صحيحة: حد الطول يرفضه
+        expect(
+          await p.check(origin: null, bridgeToken: token.substring(0, 63)),
+          isNotNull,
+          reason: 'a shorter token with a correct prefix is rejected',
+        );
       },
     );
 
