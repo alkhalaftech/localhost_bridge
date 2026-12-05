@@ -216,7 +216,10 @@ void main() {
       'seventeenth from the same source is refused by the seats, not the '
       'ledger', () async {
     final h = _Harness();
-    final srv = _server(h, maxSeatsPerOrigin: 16, maxConcurrentRequests: 16);
+    // السقف العام فوق حصة الأصل: بوابة الانشغال العام تُفحص قبل بوابة
+    // المقاعد، فلو تساوى السقفان لرُدّ السابع عشر server_busy بقطعه
+    // الفوري الموثق، لا origin_seat_limit
+    final srv = _server(h, maxSeatsPerOrigin: 16, maxConcurrentRequests: 32);
     final port = await srv.start(preferredPort: 0);
     final client = _client();
     try {
