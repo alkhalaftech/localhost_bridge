@@ -338,7 +338,7 @@ void main() {
       try {
         await dir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort
+        // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
       }
     });
     // الأب القابل للكتابة من غير المالك وبلا بت الالتصاق: البدء كله
@@ -426,7 +426,7 @@ void main() {
       try {
         await probeDir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort
+        // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
       }
     });
     final probeFile = File('${probeDir.path}/probe');
@@ -490,7 +490,7 @@ void main() {
           try {
             await entry.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
           }
         }
       }
@@ -533,7 +533,7 @@ void main() {
       try {
         await probeDir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort
+        // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
       }
     });
     final probeFile = File('${probeDir.path}/probe');
@@ -596,7 +596,7 @@ void main() {
           try {
             await entry.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
           }
         }
       }
@@ -649,7 +649,7 @@ void main() {
       try {
         await dir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort
+        // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
       }
     });
     await Process.run('/bin/chmod', <String>['777', dir.path]);

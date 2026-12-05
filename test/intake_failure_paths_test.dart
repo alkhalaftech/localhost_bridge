@@ -289,7 +289,7 @@ void main() {
       try {
         await dir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort
+        // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
       }
     });
     final protection = IntakeProtection(telemetry: const SilentTelemetry())
@@ -384,7 +384,7 @@ void main() {
       try {
         await dir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort
+        // التنظيف بغاية الجهد: إخفاق حذف المجلد المؤقت لا يغيّر نتيجة الشاهد
       }
     });
     await Process.run('/bin/chmod', <String>['500', dir.path]);
