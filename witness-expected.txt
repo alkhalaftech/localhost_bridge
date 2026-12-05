@@ -1,0 +1,4 @@
+test/dedup_source_identity_test.dart | a paired request derives its dedup source from the pairing id
+test/dedup_source_identity_test.dart | a token request derives its dedup source from the token fingerprint, never the token itself
+test/dedup_source_identity_test.dart | an origin-admitted request derives its dedup source from the normalized origin
+test/dedup_source_identity_test.dart | a unix-socket request derives its dedup source from the socket name
