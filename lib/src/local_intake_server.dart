@@ -5023,6 +5023,19 @@ class LocalIntakeServer {
         'No valid command payload found in the message',
       );
     }
+    // معرف الارتباط على قناة التوكن: حقل اختياري في رسالة الكائن —
+    // الحاضر يفحص عقد الشرف والمخالف يرد bad_request والقناة تبقى
+    // مفتوحة لأمر تالٍ، والغائب يولَّد كما اليوم ولا يدخل السجل
+    final clientCid = _wsMessageCid(body);
+    if (clientCid != null && !_cidAllowed.hasMatch(clientCid)) {
+      return _wsReplyOnce(
+        ws,
+        'bad_request',
+        'Message correlationId violates the id contract - use only '
+            'letters, digits, dots, underscores and hyphens (up to 128 '
+            'characters)',
+      );
+    }
     // سقف العمل الحي: نفس بوابته في الرد الواحد — اليتامى والمقاعد
     // ميزانية واحدة، وفوقها الرفض برمزه والقناة تبقى حية لأمرٍ تالٍ
     if (_activeRequests + _activeOrphans > config.maxConcurrentRequests) {
@@ -5044,23 +5057,94 @@ class LocalIntakeServer {
     // وميزانية المعالج نفسها — اليتم بعدها حساب الرد الواحد حرفاً
     final cancelSignal = CommandCancelSignal();
     _liveSignals.add(cancelSignal);
-    final correlationId = correlationIdGenerator();
-    final commandFuture = onCommand(
-      TrustedCommand(
-        source: auth.origin ?? 'unknown-origin',
-        payloads: payloads,
-        headers: {'x-correlation-id': correlationId},
-        correlationId: correlationId,
-        admission: auth,
-        cancellation: cancelSignal,
-      ),
+    final correlationId = clientCid ?? correlationIdGenerator();
+    final command = TrustedCommand(
+      source: auth.origin ?? 'unknown-origin',
+      payloads: payloads,
+      headers: {'x-correlation-id': correlationId},
+      correlationId: correlationId,
+      admission: auth,
+      cancellation: cancelSignal,
     );
+    // دخول سجل منع التكرار: حاضرُ العقد وحده — بمصدر القناة (بصمة
+    // التوكن المشتقة من سجل الاعتماد) وبصمة الرسالة (المسار والنص) —
+    // والغائب المولَّد لا مدخل له إطلاقاً
+    String? dedupTicketKey;
+    if (config.commandDedup && clientCid != null) {
+      final fingerprint = hexEncode(
+        sha256(<int>[
+          ...utf8.encode(config.wsPath ?? '/'),
+          ...utf8.encode(body),
+        ]),
+      );
+      final verdict = _commandDedup.enter(
+        command.dedupSource,
+        correlationId,
+        fingerprint,
+      );
+      switch (verdict.kind) {
+        case _DedupVerdictKind.entered:
+          dedupTicketKey = verdict.ticketKey;
+        case _DedupVerdictKind.replay:
+          // الإعادة الحرفية: عقد النتيجة المخزنة لا تنفيذ ثانٍ
+          final stored = verdict.entry!;
+          return _wsReplyFrame(
+            ws,
+            _contractFrame(stored.outcome!, stored.verbose),
+          );
+        case _DedupVerdictKind.duplicateInFlight:
+          return _wsReplyOnce(
+            ws,
+            'duplicate_in_flight',
+            'This command is still running - retry shortly; the stored '
+                'reply answers when it settles',
+          );
+        case _DedupVerdictKind.duplicateSettled:
+          return _wsReplyOnce(
+            ws,
+            'duplicate_settled',
+            'This command already ran and settled - its reply was not '
+                'stored for its size, and it will not run again',
+          );
+        case _DedupVerdictKind.correlationReused:
+          return _wsReplyOnce(
+            ws,
+            'correlation_id_reused',
+            'This correlation id was already used for a different command '
+                '(the message fingerprint differs)',
+          );
+        case _DedupVerdictKind.ledgerFull:
+          return _wsReplyOnce(
+            ws,
+            'ledger_full',
+            'The dedup ledger share is full of running entries - retry '
+                'shortly',
+          );
+      }
+    }
+    final commandFuture = onCommand(command);
     unawaited(
       commandFuture.then<void>(
         (_) => _liveSignals.remove(cancelSignal),
         onError: (Object _, StackTrace _) => _liveSignals.remove(cancelSignal),
       ),
     );
+    // ختم السجل مركزياً عند حسم المعالج أياً كان حسمه — كما في الرد
+    // الواحد، واليتيم بعد المهلة يختم حين حسمه فعلاً
+    if (dedupTicketKey != null) {
+      unawaited(
+        commandFuture.then<void>(
+          (settledOutcome) => _commandDedup.settleOutcome(
+            dedupTicketKey,
+            settledOutcome,
+            verbose,
+            _dedupBodyUtf8Length(settledOutcome, verbose),
+          ),
+          onError: (Object _) =>
+              _commandDedup.settleFailure(dedupTicketKey, verbose: verbose),
+        ),
+      );
+    }
     final (awaited, budgetExpired) = await _awaitCommandFuture(
       commandFuture,
       cancelSignal,
@@ -5075,10 +5159,31 @@ class LocalIntakeServer {
     } else {
       reply = _contractFrame(awaited, verbose);
     }
+    _wsReplyFrame(ws, reply);
+  }
+
+  // معرف الارتباط الاختياري لرسالة قناة التوكن: حقل نصي في كائن JSON
+  // حصراً — الرسالة غير الكائنية (النص الخام) بلا معرف فتولَّد كما اليوم
+  String? _wsMessageCid(String body) {
     try {
-      ws.add(jsonEncode(reply));
+      final decoded = jsonDecode(body);
+      if (decoded is Map) {
+        final value = decoded['correlationId'];
+        if (value is String) return value;
+      }
+    } on FormatException {
+      // الرسالة ليست JSON: لا حقل معرف
+    }
+    return null;
+  }
+
+  // إطار رد واحد على القناة: الكتابة محمية بموت القناة — الحلقة تجيب
+  // موتها
+  void _wsReplyFrame(WebSocket ws, Map<String, Object?> frame) {
+    try {
+      ws.add(jsonEncode(frame));
     } on Object {
-      // القناة ماتت وسط الرد — الحلقة تجيب موتها
+      // القناة ماتت وسط الرد
     }
   }
 
