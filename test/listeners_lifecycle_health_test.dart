@@ -257,7 +257,7 @@ void main() {
       try {
         await dir.delete(recursive: true);
       } on Object {
-        // cleanup best-effort: the socket tree is the package's job
+        // التنظيف بالمحاولة الحسنة: شجرة المقبس من شغل الحزمة وحدها
       }
     });
     final r = await rig(

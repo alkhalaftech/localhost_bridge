@@ -60,7 +60,7 @@ void main() {
           try {
             await parent.delete(recursive: true);
           } on Object {
-            // cleanup best-effort: the socket tree is the package's job
+            // التنظيف بالمحاولة الحسنة: شجرة المقبس من شغل الحزمة وحدها
           }
         });
         final srv = await _startServer('ussd-mode', parent.path);
@@ -116,7 +116,7 @@ void main() {
           try {
             await parent.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بالمحاولة الحسنة
           }
         });
         final srv = await _startServer('ussd-gone', parent.path);
@@ -150,7 +150,7 @@ void main() {
           try {
             await parent.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بالمحاولة الحسنة
           }
         });
         await Process.run('/bin/chmod', <String>['777', parent.path]);
@@ -191,7 +191,7 @@ void main() {
           try {
             await parent.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بالمحاولة الحسنة
           }
         });
         // شكل ‎/tmp المشترك: كتابة للجميع مع بت الالتصاق
@@ -235,7 +235,7 @@ void main() {
           try {
             await parent.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بالمحاولة الحسنة
           }
         });
         // عقد النشر الحقيقي: المالك وحده يعبر الأب
@@ -272,7 +272,7 @@ void main() {
           try {
             await holder.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بالمحاولة الحسنة
           }
         });
         // غائب: المسار الممرر لا وجود له تحت حامل موجود
@@ -335,7 +335,7 @@ void main() {
           try {
             await parent.delete(recursive: true);
           } on Object {
-            // cleanup best-effort
+            // التنظيف بالمحاولة الحسنة
           }
         });
         final srv = await _server('ussd-live', parent.path);
