@@ -94,7 +94,7 @@ jobs:
       - name: analyze
         run: dart analyze --fatal-infos
 
-      # The comparison script judges its own logic first: the seven
+      # The comparison script judges its own logic first: the eight
       # synthetic cases below run against the same reader and judge the
       # real verdict uses, so a broken script fails here before it can
       # pass or fail any suite.
