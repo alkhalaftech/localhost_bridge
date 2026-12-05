@@ -1,0 +1,1 @@
+@stable test/ws_channel_correlation_test.dart | a channel command with a disallowed correlation id reads bad_request and the channel stays open
