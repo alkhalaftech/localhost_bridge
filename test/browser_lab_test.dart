@@ -1579,6 +1579,15 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
     else { wake = resolve; }
   });
   try {
+    // باب المصافحة يُنتظر قبل أول كتابة: الإرسال على قناة ما زالت في
+    // طور الاتصال استثناء حالة غير صالحة لا قصة قناة — open هو الحكم
+    // وخطأ المصافحة فشل صادق يعلنه القص
+    await new Promise(function (resolve, reject) {
+      ws.onopen = function () { resolve(); };
+      ws.onerror = function () {
+        reject(new Error('the channel never opened'));
+      };
+    });
     // الاعتماد: رسالة بلا جسم أمر فسطر جسمها تجزئة الفراغ
     const authProof = await signProof(
         pairBody.token, pairBody.pairingId, 'WS', '/ws', 'lab-ws-auth', '');
