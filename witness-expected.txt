@@ -1,0 +1,4 @@
+test/replay_memory_bound_test.dart | the 4,097th distinct proof reads 503 replay_memory_full with Retry-After, and replaying the first still refuses as a replay
+test/replay_memory_bound_test.dart | a pairing that fills its 1,024 share reads 503 alone with Retry-After to its oldest entry while another pairing keeps proving
+test/pairing_signature_test.dart | the replay cache is capped at 4,096 entries: a stamp flood never opens a replay window
+test/intake_rejection_registry_test.dart | walks the whole rejection registry on the live wire: registered status, the literal code in the body, and the registered close flavor
