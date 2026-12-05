@@ -590,7 +590,7 @@ bool _selftestCase(
   return ok;
 }
 
-/// The selftest: twelve synthetic runs judged by the same reader and
+/// The selftest: thirteen synthetic runs judged by the same reader and
 /// judge the real verdict uses, covering a clean green, the exact
 /// expected red whose annotation must carry the multi-line message and
 /// the suite-owned stack frame, the bare red, the mismatch in both
@@ -598,8 +598,9 @@ bool _selftestCase(
 /// file, a matching expected red under a done event whose success flag
 /// is missing, and the leg-restricted expected lines: respected on
 /// their own leg, ignored on the other leg, an unexpected red when the
-/// restricted name turns red there, and a prefix-free list judging the
-/// same on both legs.
+/// restricted name turns red there, a prefix-free list judging the
+/// same on both legs, and a restricted line read while the run named
+/// no leg - a named problem that reddens the verdict.
 bool _selftest() {
   final Directory dir = Directory.systemTemp.createTempSync(
     'witness-check-selftest-',
@@ -903,6 +904,35 @@ bool _selftest() {
           'floor green: ${globalOnFloor.green}',
     );
     if (!sameGreen) allOk = false;
+
+    // 13) السطرُ المقيَّدُ بلا رجلٍ (‏--leg غائبة) مشكلةٌ مسمّاةٌ
+    //     تُحمرُّ الحكمَ لا تجاهلٌ صامتٌ للقيد: القارئُ نفسُهُ الذي
+    //     يستعملُهُ الحكمُ الحقيقيُّ (_readExpected بلا رجلٍ، ثم
+    //     مشكلاتُها على التقرير كما يجمعُها main) يسمّي المشكلةَ
+    //     ويُرجعُ مجموعةً فارغةً، والمشكلةُ على تقريرٍ نظيرٍ تجعلَ
+    //     الحكمَ أحمرَ.
+    final List<String> problems13 = <String>[];
+    final Set<String> noLegSet = _readExpected(
+      restrictedExpectedPath,
+      problems13,
+    );
+    final RunReport noLegReport = _readReport(cleanPath);
+    noLegReport.problems.addAll(problems13);
+    final WitnessVerdict noLegVerdict = _judge(noLegReport, noLegSet);
+    final bool namedRestriction = problems13.any(
+      (String problem) => problem.contains('the run named no leg'),
+    );
+    allOk &= _selftestCase(
+      13,
+      'a leg-restricted line with no named leg is a named problem that '
+      'reddens the verdict',
+      noLegVerdict.green,
+      false,
+      detail:
+          'problem named: $namedRestriction, '
+          'expected names: ${noLegSet.length}',
+    );
+    if (!namedRestriction || noLegSet.isNotEmpty) allOk = false;
   } finally {
     try {
       dir.deleteSync(recursive: true);
