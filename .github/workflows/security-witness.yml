@@ -94,10 +94,12 @@ jobs:
       - name: analyze
         run: dart analyze --fatal-infos
 
-      # The comparison script judges its own logic first: the eight
+      # The comparison script judges its own logic first: the twelve
       # synthetic cases below run against the same reader and judge the
       # real verdict uses, so a broken script fails here before it can
-      # pass or fail any suite.
+      # pass or fail any suite - including the leg-restricted expected
+      # lines (own leg, other leg, unexpected red there, prefix-free
+      # sameness across both legs).
       - name: witness script selftest
         run: dart run .github/witness/witness_check.dart --selftest
 
@@ -181,13 +183,19 @@ jobs:
       # the recorded events, names every red, and compares the red set
       # with witness-expected.txt when the checkout carries one. Its exit
       # code is the job's verdict - green only when the run turned red
-      # exactly as expected.
+      # exactly as expected. The matrix leg rides in as an environment
+      # variable, so a leg-restricted expected line (`@<leg> ...`) counts
+      # on its named leg alone and every other leg ignores it; the
+      # script text reads the variable at run time and carries no
+      # expression of its own.
       - name: witness verdict
         if: always()
         shell: bash
+        env:
+          WITNESS_LEG: ${{ matrix.sdk }}
         run: |
           if [ -f witness-expected.txt ]; then
-            dart run .github/witness/witness_check.dart "$RUNNER_TEMP/witness-tests.json" witness-expected.txt
+            dart run .github/witness/witness_check.dart "$RUNNER_TEMP/witness-tests.json" witness-expected.txt --leg="$WITNESS_LEG"
           else
             dart run .github/witness/witness_check.dart "$RUNNER_TEMP/witness-tests.json"
           fi

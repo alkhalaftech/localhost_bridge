@@ -5,9 +5,11 @@
 // كلِّ حمراءٍ أولُ إطارٍ من تتبعِها يخصُّ ملفَ الاختبارِ، ويقارنُ
 // مجموعةَ الحمراءَ بالقائمةِ المتوقّعةِ إن حُملَت، ويحمرّ أيضًا عند
 // عجزِ القراءةِ أو انقطاعِ التشغيلِ قبلَ نهايتِه أو تناقضِ حدثِ
-// الإنهاءِ معِ الحمراءَ. الاعتمادُ هنا dart:io وdart:convert حصرًا
-// حتى يجري السكربتُ بـ`dart run` في سيرِ الشاهدِ دونَ أيِّ تبعيةٍ
-// خارجية.
+// الإنهاءِ معِ الحمراءَ. والقائمةُ تقبلُ سطراً مقيَّداً برجلِ السيرِ
+// ببادئة `@<leg> ` فيُحسَبُ على الرجلِ المسمَّى وحده ويتجاهله كلُّ
+// رجلٍ آخر، والرجلُ يصلُ السكربتِ وسيطاً صريحاً `--leg=`. الاعتمادُ
+// هنا dart:io وdart:convert حصرًا حتى يجري السكربتُ بـ`dart run` في
+// سيرِ الشاهدِ دونَ أيِّ تبعيةٍ خارجية.
 import 'dart:convert';
 import 'dart:io';
 
@@ -278,10 +280,36 @@ RunReport _readReport(String path) {
   return report;
 }
 
+/// True when the line carries the leg restriction prefix: an at-sign,
+/// a leg name, and a space before the test name. A bare at-sign or a
+/// line with no space after it stays a plain line, exactly as the
+/// standing lists spelled it.
+bool _isLegRestricted(String line) {
+  final int space = line.indexOf(' ');
+  return line.startsWith('@') && space > 1;
+}
+
+/// Resolves one expected-file line against the run's leg: a restricted
+/// line counts on its named leg alone and joins no set anywhere else,
+/// and a plain line counts on every leg unchanged. Null means the line
+/// does not join this run's expected set.
+String? _expectedNameForLeg(String line, String? leg) {
+  if (!_isLegRestricted(line)) return line;
+  if (leg == null) return null;
+  final int space = line.indexOf(' ');
+  return line.substring(1, space) == leg
+      ? line.substring(space + 1).trim()
+      : null;
+}
+
 /// Reads the expected file: a line that is empty or starts with the
-/// comment marker is ignored, every other line is one full test name.
-/// A missing expected file is a problem of the run, not an empty set.
-Set<String> _readExpected(String path, List<String> problems) {
+/// comment marker is ignored, every other line is one full test name,
+/// and a line prefixed `@<leg> ` counts on that leg alone while every
+/// other leg skips it. A missing expected file is a problem of the
+/// run, not an empty set, and a restricted line read while the run
+/// named no leg is a problem too: an unknown leg must not silently
+/// swallow the restrictions.
+Set<String> _readExpected(String path, List<String> problems, {String? leg}) {
   final file = File(path);
   if (!file.existsSync()) {
     problems.add('the expected file does not exist: $path');
@@ -298,7 +326,15 @@ Set<String> _readExpected(String path, List<String> problems) {
   for (final raw in lines) {
     final line = raw.trim();
     if (line.isEmpty || line.startsWith('#')) continue;
-    names.add(line);
+    if (_isLegRestricted(line) && leg == null) {
+      problems.add(
+        'the expected file restricts a line to one leg but the run named '
+        'no leg (pass --leg=<leg>): $line',
+      );
+      continue;
+    }
+    final String? name = _expectedNameForLeg(line, leg);
+    if (name != null) names.add(name);
   }
   return names;
 }
@@ -554,13 +590,16 @@ bool _selftestCase(
   return ok;
 }
 
-/// The selftest: eight synthetic runs judged by the same reader and
+/// The selftest: twelve synthetic runs judged by the same reader and
 /// judge the real verdict uses, covering a clean green, the exact
 /// expected red whose annotation must carry the multi-line message and
 /// the suite-owned stack frame, the bare red, the mismatch in both
 /// directions, the cut run, the contradicting done event, the missing
-/// file, and a matching expected red under a done event whose success
-/// flag is missing.
+/// file, a matching expected red under a done event whose success flag
+/// is missing, and the leg-restricted expected lines: respected on
+/// their own leg, ignored on the other leg, an unexpected red when the
+/// restricted name turns red there, and a prefix-free list judging the
+/// same on both legs.
 bool _selftest() {
   final Directory dir = Directory.systemTemp.createTempSync(
     'witness-check-selftest-',
@@ -741,6 +780,129 @@ bool _selftest() {
       detail: 'cut-run problem named: $namedCut',
     );
     if (!namedCut) allOk = false;
+
+    // 9) سطرٌ مقيَّدٌ برجلٍ يُحترَمُ على رجلِه: القائمةُ تسمّي الحمراءَ
+    //    على الرجلِ المسمَّى وحده فيكونُ الحكمُ أخضرَ عليها، بلا مشكلةٍ
+    //    مسمّاةٍ وباسمٍ واحدٍ في المجموعة.
+    const String restrictedLine =
+        '@stable test/channel_lab_test.dart | the channel scene refuses';
+    final String restrictedExpectedPath = write(
+      'case9-expected.txt',
+      '$restrictedLine\n',
+    );
+    final String restrictedRedPath = write(
+      'case9.ndjson',
+      _ndjson(
+        suitePath: 'test/channel_lab_test.dart',
+        testName: 'the channel scene refuses',
+        passes: false,
+        doneSuccess: false,
+      ),
+    );
+    final List<String> problems9 = <String>[];
+    final Set<String> stableSet = _readExpected(
+      restrictedExpectedPath,
+      problems9,
+      leg: 'stable',
+    );
+    final WitnessVerdict onItsLeg = _judge(
+      _readReport(restrictedRedPath),
+      stableSet,
+    );
+    allOk &= _selftestCase(
+      9,
+      'a leg-restricted line is the expected red on its own leg',
+      onItsLeg.green,
+      true,
+      detail:
+          'problems: ${problems9.length}, expected names: ${stableSet.length}',
+    );
+    if (problems9.isNotEmpty || stableSet.length != 1) allOk = false;
+
+    // 10) السطرُ المقيَّدُ يُتجاهَلُ على الرجلِ الآخر: قائمةُ الرجلِ
+    //     الآخرِ لا تحويه، فتشغيلٌ نظيرٌ بلا تلك الحمراءَ أخضرٌ بلا
+    //     «متوقّعٌ ولم يحمرّ» ولا مشكلةٍ مسمّاة.
+    final List<String> problems10 = <String>[];
+    final Set<String> floorSet = _readExpected(
+      restrictedExpectedPath,
+      problems10,
+      leg: '3.8.0',
+    );
+    final WitnessVerdict ignoredElsewhere = _judge(
+      _readReport(cleanPath),
+      floorSet,
+    );
+    allOk &= _selftestCase(
+      10,
+      'a leg-restricted line is ignored on the other leg',
+      ignoredElsewhere.green,
+      true,
+      detail: 'expected names on the other leg: ${floorSet.length}',
+    );
+    if (floorSet.isNotEmpty || problems10.isNotEmpty) allOk = false;
+
+    // 11) الاسمُ المقيَّدُ أحمرُ على الرجلِ الآخر = أحمرٌ غيرُ متوقَّع:
+    //     القائمةُ هناك لا تحويه فيحمرّ الحكمُ وتُسمّى الحمراءُ بالاسم.
+    final WitnessVerdict unexpectedElsewhere = _judge(
+      _readReport(restrictedRedPath),
+      floorSet,
+    );
+    final bool namedUnexpected = unexpectedElsewhere.unexpectedReds.any(
+      (RedTest r) => r.testName == 'the channel scene refuses',
+    );
+    allOk &= _selftestCase(
+      11,
+      'a restricted name red on the other leg is an unexpected red',
+      unexpectedElsewhere.green,
+      false,
+      detail: 'unexpected red named: $namedUnexpected',
+    );
+    if (!namedUnexpected) allOk = false;
+
+    // 12) قائمةٌ قديمةٌ بلا بادئةٍ تعطي الحكمَ نفسَه على الرجلين: السطرُ
+    //     العالميُّ يدخل المجموعتينِ معاً فالحمراءُ المتوقّعَةُ متوقّعَةٌ
+    //     على الرجلينِ معاً — سلوكُ القوائمِ القائمةِ بلا تغيير.
+    final String globalExpectedPath = write(
+      'case12-expected.txt',
+      'test/example_test.dart | example fails\n',
+    );
+    final List<String> problemsStable = <String>[];
+    final List<String> problemsFloor = <String>[];
+    final Set<String> globalStable = _readExpected(
+      globalExpectedPath,
+      problemsStable,
+      leg: 'stable',
+    );
+    final Set<String> globalFloor = _readExpected(
+      globalExpectedPath,
+      problemsFloor,
+      leg: '3.8.0',
+    );
+    final WitnessVerdict globalOnStable = _judge(
+      _readReport(matchedPath),
+      globalStable,
+    );
+    final WitnessVerdict globalOnFloor = _judge(
+      _readReport(matchedPath),
+      globalFloor,
+    );
+    final bool sameGreen =
+        globalOnStable.green &&
+        globalOnFloor.green &&
+        globalStable.length == 1 &&
+        globalFloor.length == 1 &&
+        problemsStable.isEmpty &&
+        problemsFloor.isEmpty;
+    allOk &= _selftestCase(
+      12,
+      'a prefix-free list judges the same on both legs',
+      sameGreen,
+      true,
+      detail:
+          'stable green: ${globalOnStable.green}, '
+          'floor green: ${globalOnFloor.green}',
+    );
+    if (!sameGreen) allOk = false;
   } finally {
     try {
       dir.deleteSync(recursive: true);
@@ -755,20 +917,34 @@ void main(List<String> arguments) {
   if (arguments.length == 1 && arguments.first == '--selftest') {
     exit(_selftest() ? 0 : 1);
   }
-  if (arguments.isEmpty || arguments.length > 2) {
+  // الرجلُ وسيطٌ مسمَّى صريحٌ لا استيفاءٌ في النص: سيرُ الشاهدِ يمرّرُ
+  // رجلَ المصفوفةِ عبرَ متغيرِ البيئةِ فيقرأه الحكمُ من هنا، وغيابُه
+  // مع قائمةٍ فيها سطرٌ مقيَّدٌ مشكلةٌ مسمّاةٌ لا تجاهلٌ صامت.
+  String? leg;
+  final positional = <String>[];
+  for (final String argument in arguments) {
+    if (argument.startsWith('--leg=')) {
+      leg = argument.substring('--leg='.length);
+    } else {
+      positional.add(argument);
+    }
+  }
+  if (leg != null && leg.isEmpty) leg = null;
+  if (positional.isEmpty || positional.length > 2) {
     stderr.writeln(
-      'usage: dart run .github/witness/witness_check.dart <reporter-file> [expected-file]',
+      'usage: dart run .github/witness/witness_check.dart <reporter-file> '
+      '[expected-file] [--leg=<leg>]',
     );
     stderr.writeln(
       '       dart run .github/witness/witness_check.dart --selftest',
     );
     exit(1);
   }
-  final RunReport report = _readReport(arguments.first);
+  final RunReport report = _readReport(positional.first);
   Set<String>? expected;
-  if (arguments.length == 2) {
+  if (positional.length == 2) {
     final problems = <String>[];
-    expected = _readExpected(arguments[1], problems);
+    expected = _readExpected(positional[1], problems, leg: leg);
     report.problems.addAll(problems);
   }
   final WitnessVerdict verdict = _judge(report, expected);
