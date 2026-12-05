@@ -1522,9 +1522,9 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
 
 (async () => {
   mark('LAB-WSPAIR-PAGE-ORIGIN:' + location.origin);
-  // مثبّت الزمن الافتراضي: الجلب المعلق يمسك الساعة كي تعبر إطارات
-  // القناة الحقيقية إلى الصفحة قبل التقاط الـDOM
-  const waiter = fetch('/ws-wait').catch(function () {});
+  // طور الاقتران على قصته القائمة: جلبٌ ونومٌ افتراضي بلا مثبّت زمن —
+  // لا جلباً معلقاً يمسك الساعة هنا فالنوم الافتراضي يمرّ تحت الميزانية
+  // وتكتمل قصة الاقتران قبل أن يبدأ حامل زمن القناة
   const RESEND_LIMIT = 5;
   const RESEND_GAP_MS = 250;
   const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1558,12 +1558,28 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
   }
   if (!(pairRes && pairRes.status === 200 && pairBody && pairBody.token)) {
     mark('LAB-WSPAIR:PAIR-UNRESOLVED:' + (pairRes ? pairRes.status : 'none'));
-    await fetch('/ws-done').catch(function () {});
-    await waiter;
     return;
   }
+  // مثبّت الزمن الافتراضي لطور القناة وحده: لا حامل قبل هذه اللحظة كي
+  // لا يجمّد ساعةَ نومِ إعادة الإرسال الافتراضية أعلاه، والجلب المعلق
+  // من هنا يمسك الساعة كي تعبر إطارات القناة الحقيقية إلى الصفحة قبل
+  // التقاط الـDOM — فالقناة سوكيت لا يوقف الزمن الافتراضي بنفسه
+  // (ترويسة الملف)
+  const waiter = fetch('/ws-wait').catch(function () {});
   // القناة المقترنة: الاعتماد بإثبات جسم الفراغ ثم الأغلفة الموقَّعة
   const ws = new WebSocket(WS_URL);
+  // الصمّام الصادق لمليئة القناة: مؤقت افتراضي مسمّى لا يمرّ ما دام
+  // الحامل معلقاً فالساعة مجمّدة، وإن انكسر الحجز وتحرّكت الساعة علّم
+  // علامة العطل بالاسم وأغلق القناة فتُيقَظ القصة الموقوفة على ردٍّ
+  // لا يأتي بدل خمودٍ صامت يُقرأ من الـDOM الملتقط. وعتبته فوق أي
+  // مرورٍ شرعيٍّ للطور (الساعة لا تتحرك طوال حيازة الحامل) ودون
+  // ميزانية الزمن الافتراضي كي يُقرأ قبل الالتقاط، ويُفكّ قبل نهاية
+  // القصة فلا يعلّم في نجاحها أبداً
+  const WAIT_GUARD_MS = 15000;
+  const waitGuard = setTimeout(function () {
+    mark('LAB-WSPAIR:WAIT-TIMEOUT');
+    try { ws.close(); } catch (e) {}
+  }, WAIT_GUARD_MS);
   const replies = [];
   let wake = null;
   ws.onmessage = function (e) {
@@ -1644,6 +1660,9 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
   } catch (browserError) {
     mark('LAB-WSPAIR:THREW');
   }
+  // فكّ الصمّام قبل نهاية القصة: التحرك الافتراضي بعد تحرير الحامل لا
+  // يجد صمّاماً حياً فلا يعلّم قصةً نجحت
+  clearTimeout(waitGuard);
   await fetch('/ws-done').catch(function () {});
   await waiter;
   mark('LAB-WSPAIR-END');
@@ -1793,6 +1812,15 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       reason:
           'the channel story never threw (the newline anchors the '
           'verdict line, not the page source)',
+    );
+    expect(
+      dom,
+      isNot(contains('LAB-WSPAIR:WAIT-TIMEOUT\n')),
+      reason:
+          'the hold on the virtual clock never broke mid-story: the '
+          'named guard timer can only fire when the clock resumes '
+          'before the channel story disarms it, and its mark names the '
+          'broken hold instead of a silent dormancy',
     );
   });
 
