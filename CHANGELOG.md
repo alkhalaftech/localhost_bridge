@@ -55,6 +55,61 @@
   so). On Dart 3.13+ the channel works exactly as before, with the
   ceiling enforced at the upgrade and no fallback upgrade without a
   memory limit. See MIGRATION-0.2.0.md.
+- **Breaking (API): pairing now asks the host, and `pair()` is
+  asynchronous** - `enablePairing` takes a required `onPairingRequest`
+  callback (`BridgePresets.mobile` takes it too), asked once per
+  pairing session with a `PairingRequest` carrying the origin exactly
+  as it arrived (punycode preserved) and `decideBy`, the moment the
+  prompt window must close - a machine-approved pairing is the host's
+  decision and the host's responsibility, and the prompt window closes
+  at `decideBy`. `pair()` returns `Future<PairingOutcome>`: a
+  synchronous `true`/`false` decides in the call (the token, or `403
+  pair_denied`), a `Future<bool>` parks the attempt and the door
+  answers `202 {"ok":true,"pending":true}` while the question is open -
+  the page re-sends the same code until the token or the refusal is
+  ready; an answer completing past `decideBy` is ignored (no token and
+  no trace), so is a question left unanswered past its one-minute
+  window (also `pair_denied`), and a callback that throws is a denial.
+  The wrong-code budget is per origin: five wrong codes from one origin
+  answer that origin alone `429 pair_budget_exceeded` (the honest
+  `Retry-After` carries the session's remaining life) and never stop
+  another origin; the session dies outright at its fifty-wrong-attempt
+  total, so the fifty-first wrong code reads `pair_code_invalid`
+  against a fresh session. Before: a correct code alone issued the
+  token in the same call, and the budget was shared across every live
+  session. See MIGRATION-0.2.0.md.
+- **Breaking (API): the unix-socket option names a parent directory,
+  and the bridge builds the private directory itself** -
+  `BridgeConfig.unixSocketPath` (a full socket file path the host
+  prepared) is replaced by `BridgeConfig.unixSocketDir`: the bridge
+  creates a private subdirectory inside the named parent
+  (`localhost_bridge-…`, via `Directory.createTemp`), tightens it to
+  mode 0700 with the system `/bin/chmod` and verifies the actual mode
+  before anything binds, then binds `bridge.sock` inside it under the
+  standing owner-only guard. The live socket path reads as the new
+  `LocalIntakeServer.unixSocketPath` getter (null before the first
+  start and after `stop`/`pause`). The parent is judged once, before
+  any port is tried, through `start()`'s returned future: it must be an
+  existing directory, and one writable by group or other is refused
+  **unless it carries the sticky bit** (S_ISVTX, mode bit 0o1000) -
+  `/tmp` (mode 1777) is accepted by design; a missing parent or a
+  regular file is refused. At `stop` and `pause`, and when the bind
+  fails, the socket file is removed and then the directory the package
+  created; a removal that cannot complete warns once, muted, and never
+  breaks the stop. See MIGRATION-0.2.0.md.
+- **Breaking (Behavior): `update()` admits only the generator token
+  shape** - a token passed explicitly must match the one shape
+  `generateBridgeToken` produces (exactly 64 lowercase hex characters,
+  `^[0-9a-f]{64}$`) on top of the standing character-diversity floor;
+  anything else throws `ArgumentError` at set time naming the byte
+  length and `generateBridgeToken`, never the token itself (the old
+  length floor and header-cap bounds for explicit tokens are subsumed
+  by the shape). A saved token of any other shape keeps loading with
+  one rotation warning - a host never locks itself out at upgrade - and
+  rotating it with `generateBridgeToken` is the upgrade duty: the
+  pairing proofs derive their HMAC key from the token's raw bytes, so
+  only the generator shape can ever match a request. See
+  MIGRATION-0.2.0.md for the kept-working rule and the rotation line.
 - Security: a WebSocket channel holds no command seat before its
   credential. Credential-less channels wait in a small internal pool -
   8 channels in total, `maxSeatsPerOrigin` (default 4) per origin - and
@@ -183,26 +238,32 @@
   the same start with the `[::1]:port` and bare `::1` spellings; a host
   that cannot bind `::1` warns once and stays on `127.0.0.1` alone.
   Off, the authority set keeps exactly its IPv4 loopback forms.
-- API: an optional unix-socket listener - `BridgeConfig.unixSocketPath`
-  (default off; Linux and macOS) also serves HTTP on the named
-  filesystem path for local CLI clients. The socket file's owner-only
-  permissions (mode 0600, enforced by the system `/bin/chmod` at its
-  full path and verified by reading the actual file mode before
-  anything is served) are the transport boundary, and the socket's
-  parent directory must already be owner-only (mode 0700) - a
-  permissive parent fails the whole start naming the directory (judged
-  once, before any port is tried), so the socket is only ever created
-  where no other user can traverse; a chmod or verification failure
-  fails the start - the failure message names `/bin/chmod` at its
-  fixed path - so no unguarded socket ever serves. The request rides
-  the same single admission step with no
+- API: an optional unix-socket listener - `BridgeConfig.unixSocketDir`
+  (default off; Linux and macOS) also serves HTTP for local CLI
+  clients: the bridge creates a private socket directory inside the
+  named parent (`localhost_bridge-…`, via `Directory.createTemp`) and
+  binds `bridge.sock` there. The socket file's owner-only permissions
+  (mode 0600, enforced by the system `/bin/chmod` at its full path and
+  verified by reading the actual file mode before anything is served)
+  are the transport boundary, and the private directory around it is
+  tightened to mode 0700 by the same tool and verified the same way,
+  so the socket is only ever created where no other user can traverse.
+  The named parent is judged once, before any port is tried, through
+  `start()`'s returned future: it must be an existing directory, and
+  one writable by group or other is refused unless it carries the
+  sticky bit (S_ISVTX) - `/tmp` (mode 1777) is accepted by design; a
+  missing parent or a regular file fails the whole start naming the
+  directory, and a chmod or verification failure fails it - the
+  failure message names `/bin/chmod` at its fixed path - so no
+  unguarded socket ever serves. The request rides the same single
+  admission step with no
   Origin (token alone; a headerless CLI needs
   `OriginPolicy.requireFetchMetadata: false`, the standing switch)
-  behind the same Host gate. An occupied path fails the start with
-  `IntakeBindException` (the package never deletes a path it did not
-  create); the socket file the package created is removed at `stop` -
-  and when its bind fails the guard - so a restart on the same path
-  rebinds cleanly. The open-connection cap
+  behind the same Host gate. The live socket path reads as
+  `server.unixSocketPath` while a listener is bound; the socket file
+  and the private directory the package itself created are removed at
+  `stop` and `pause` - and when the bind fails - so a restart rebinds
+  cleanly. The open-connection cap
   counts this listener too.
 - API: an optional TLS transport - `BridgeConfig.securityContext`
   (default off) binds the bridge's TCP listeners as plain sockets fed
@@ -214,7 +275,7 @@
   installs, or trusts a certificate and never reads or writes any file
   for TLS - the host supplies the context and owns the device trust in
   the certificate. Off by default the wire stays letter identical plain
-  HTTP; setting `securityContext` together with `unixSocketPath` throws
+  HTTP; setting `securityContext` together with `unixSocketDir` throws
   `ArgumentError` at construction.
 - API: the mobile lifecycle pair - `pause()` closes every bound
   listener under the same graceful drain `stop()` runs and remembers the
@@ -295,12 +356,24 @@
   `TrustedCommand.admission` delivers that record to the host, and
   `intakeRejectionRegistry` is the single table behind every rejection
   code on the wire.
+- API: two public readers over the new facts - `IntakeProtection.pairingQualified(origin)`
+  (the same qualification the pairing door reads: the list with its
+  remembered always-allow consents, the bridge's own served origin
+  while the local-pages option is armed, or the hardened allow-all
+  shape - discovery deliberately absent) so a host can judge a page's
+  pairing eligibility before it opens the door, and
+  `IntakeAdmission.provesBody(bodyBytes)` (true when the record's
+  deferred pairing proof verifies over exactly these body bytes; false
+  settles nothing, and a success is sticky for the record's life) so
+  deferred-proof hosts verify at the moment the body is in hand.
 - Behavior: a `413` over an unread body writes the reply and flushes
   before the write side closes - the sender reads the code even when it
   never stops sending, the seat frees at the reply, and the remaining
   body drains in the background within the existing discard limits.
-- API: `update()` refuses a configured token longer than the wire's
-  header cap (a request carrying it could never pass `token_too_long`).
+- API: `update()` refuses a configured token the wire could never
+  carry - a token over the header cap, like every token outside the
+  generator shape above, throws at set time (a request carrying it
+  could never pass `token_too_long`).
 - Compatibility: a saved token over the cap boots the token layer inert
   with one loud rotation warning instead of silently never matching.
 - Behavior: a `HEAD` response carries headers only - no JSON body on
@@ -310,9 +383,15 @@
   wildcard entry matches the host on any port.
 - API: the pairing route - `POST /pair` (only while pairing is armed)
   exchanges the displayed one-time code for the origin-bound token; its
-  replies always echo CORS (the code is the gate, not the origin), and
-  disarmed the path rides the ordinary non-root behavior, wire letter
-  unchanged. The allowed CORS header list extends with
+  replies echo CORS for an origin the pairing policy qualifies, and for
+  no one else - an unqualified requester gets no echo at all, so the
+  browser blocks reading whatever the door answered (the code is the
+  gate, and a vouched-for origin is what makes the door readable);
+  while the host's confirmation question is open the door answers `202
+  {"ok":true,"pending":true}` and the page re-sends the same code (see
+  the breaking entry above); disarmed the path rides the ordinary
+  non-root behavior, wire letter unchanged. The allowed CORS header
+  list extends with
   `X-Bridge-Pairing` only while pairing is armed, and the single-value
   gate and the 256-byte length gate guard it there (`400
   duplicate_header`, `400 pairing_too_long`).
@@ -326,15 +405,36 @@
 - Security: proof-of-possession for paired pages - under
   `requireOriginWithToken`, a page signs every request with HMAC-SHA-256
   (the package's internal digest primitives) over the pairing id, a
-  millisecond wall-clock stamp, the method, the path, and the
-  correlation id, and presents the proof in `X-Bridge-Pairing`: the raw
-  paired token never travels after pairing day. The stamp accepts one
+  millisecond wall-clock stamp, the method, the path, the
+  correlation id, and the SHA-256 of the exact request body bytes
+  (the canonical string's final line), and presents the proof in
+  `X-Bridge-Pairing`: the raw
+  paired token never travels after pairing day. On the HTTP door the
+  proof verifies only after the body has been read, so a proof proves
+  one body and nothing else and a failed verification answers the
+  standing `403 token_required` leaving no trace - no replay stamp, no
+  quota seat, no security line. The stamp accepts one
   minute of clock skew; a reused proof or a stale stamp answers `403
   pair_signature_replay` (the replay cache keys the full proof, so two
   different commands signed within the same millisecond never collide);
   verification compares constant-time, the
   origin binding is checked before any token verdict, and an unqualified
   origin never learns whether its proof was valid.
+- Security: a command on a channel admitted by a pairing proof is
+  signed one by one, and the door's echo is for the qualified alone.
+  Every such command travels as a signed envelope -
+  `{"pairing": "id.stamp.sig", "correlationId": "...", "body": "..."}`:
+  the command text exactly as the HTTP bodies carry it, the correlation
+  id mandatory because the proof signs it, and the proof signed over
+  `WS`, the channel path, the correlation id, and the SHA-256 of the
+  command bytes. Each message passes the full admission-and-settle step
+  on its own: it counts into its origin's seat share and rate budget
+  exactly like an HTTP command, a quota refusal arrives as one
+  rejection frame and the channel stays open, a malformed envelope or a
+  correlation id outside the allowed shape reads `bad_request`, a
+  missing or wrong proof `token_required`, a replayed proof
+  `pair_signature_replay`. The token-authenticated channel keeps its
+  raw message wire unchanged.
 - API: the pairing entrances refuse a disposed protection -
   `startPairing` and `pair` throw `StateError` after `dispose`, and
   `restorePairedOrigin` throws `ArgumentError` for a remainder above
@@ -561,9 +661,9 @@
   included) stays refused exactly as before.
 - API: the four protection presets - `BridgePresets.closed()`,
   `allowList(origins:)`, `tokenOnly(token:)`, and
-  `mobile(token:, origins:)` (the paired-host shape: the token plus
-  `requireOriginWithToken` and pairing armed with the host's
-  callbacks). Each preset returns an `IntakeProtection` whose policy is
+  `mobile(token:, onPairingRequest:, origins:)` (the paired-host shape:
+  the token plus `requireOriginWithToken` and pairing armed under the
+  host's confirmation callback, which the preset requires). Each preset returns an `IntakeProtection` whose policy is
   exactly the shape its documentation names, none of them opens
   allow-all and none arms discovery, and the standing token validation
   runs at build time - a preset never arms a token the wire would

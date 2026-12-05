@@ -2,7 +2,7 @@
 
 Every breaking change in 0.2.0 has exactly one section here, in the
 CHANGELOG's order: what was, what is now, and what you change in your
-code, each with a short example. What sits outside these five is
+code, each with a short example. What sits outside these eight is
 either additive, off by default, or a default-on change the CHANGELOG
 documents in its own entries - the token failure window is one such
 default-on change: the previous release checked the lock before the
@@ -183,4 +183,134 @@ import 'package:localhost_bridge/localhost_bridge.dart';
 // Throws ArgumentError at server construction on a dart:io older
 // than 3.13; arms the channel on 3.13+.
 final config = BridgeConfig(wsPath: '/bridge');
+```
+
+## Pairing now asks the host, and `pair()` is asynchronous
+
+**What was:** through the 0.2.0 development line, pairing answered a
+correct code with the origin-bound token in the same call - the host
+was never asked, the wrong-code budget was shared across every live
+session (five wrong codes from any page burned the displayed code's
+budget), and `pair()` returned `PairingOutcome` directly.
+
+**What is now:** every pairing passes the host's own confirmation.
+`enablePairing` takes a required `onPairingRequest` callback, asked
+once per pairing session with a `PairingRequest` - the origin exactly
+as it arrived (punycode preserved, never decoded; the token binds to
+this exact string), and `decideBy`, the moment the prompt window must
+close. Return a `bool` and the verdict rides the same call; return a
+`Future<bool>` and the door answers `202 {"ok":true,"pending":true}` -
+`pair()` returns `Future<PairingOutcome>` and `PairingOutcome.pending()`
+(read `isPending`) is the parked state - and the page re-sends the same
+code until the token or the refusal is ready. An answer completing past
+`decideBy` is ignored (no token, no trace), a question left unanswered
+past its one-minute window reads `403 pair_denied`, and a callback that
+throws is a denial too. The wrong-code budget is per origin: five wrong
+codes from one origin answer that origin alone `429
+pair_budget_exceeded`, other origins keep their own budget, and the
+session dies at its fifty-wrong-attempt total. A machine-approved
+pairing is the host's decision and the host's responsibility: the
+callback shows the origin and asks the human - "if you did not start
+pairing from this site just now, refuse" - and closes its window at
+`request.decideBy` so no prompt outlives its question.
+
+**What you change:** pass the callback (it is required now, on
+`enablePairing` and on `BridgePresets.mobile` alike), await `pair()`,
+and handle the pending state:
+
+```dart
+import 'package:localhost_bridge/localhost_bridge.dart';
+
+final protection = BridgePresets.mobile(
+  token: generateBridgeToken(),
+  // The host's confirmation: asked once per pairing session.
+  onPairingRequest: (request) async {
+    final approved = await askTheHuman(
+      origin: request.origin,
+      closesAt: request.decideBy, // close the prompt at this moment
+    );
+    return approved;
+  },
+);
+final outcome = await protection.pair(origin: pageOrigin, code: offer.code);
+if (outcome.isPending) {
+  // 202 {"ok":true,"pending":true} - re-send the same code later.
+} else if (outcome.rejection != null) {
+  // 403 pair_denied (or the standing codes).
+} else {
+  // outcome.token bound to request.origin, outcome.pairingId beside it.
+}
+```
+
+## The unix-socket option names a parent directory, and the bridge builds the private directory itself
+
+**What was:** `BridgeConfig.unixSocketPath` named the socket file's
+full path, and the host had to prepare the parent directory itself as
+owner-only (mode 0700) before starting - a permissive parent failed
+the start.
+
+**What is now:** `BridgeConfig.unixSocketDir` names a parent
+directory, and the bridge builds the boundary itself: it creates a
+private subdirectory inside the parent (`localhost_bridge-…`, via
+`Directory.createTemp`), tightens it to mode 0700 with the system
+`/bin/chmod` and verifies the actual mode before anything binds, and
+binds `bridge.sock` inside it under the standing owner-only guard
+(mode 0600, verified the same way). The parent is judged once, before
+any port is tried, through `start()`'s returned future: it must be an
+existing directory; one writable by group or other is refused unless
+it carries the sticky bit (S_ISVTX) - `/tmp` (mode 1777) is accepted
+by design; a missing parent or a regular file is refused. The live
+socket path reads as the new `server.unixSocketPath` getter (null
+before the first start and after `stop`/`pause`), and at `stop`,
+`pause`, and a failed bind the socket file is removed and then the
+directory the package created.
+
+**What you change:** name a parent directory instead of a socket file
+path, and drop the hand-made parent preparation - the bridge makes its
+own private directory inside whatever you name:
+
+```dart
+import 'package:localhost_bridge/localhost_bridge.dart';
+
+// Was: BridgeConfig(unixSocketPath: '/run/myapp/bridge.sock'), with a
+// hand-prepared owner-only parent. Now:
+const config = BridgeConfig(unixSocketDir: '/run/myapp');
+// A shared machine's /tmp is acceptable by design: it carries the
+// sticky bit (S_ISVTX), so the created 0700 directory stays private.
+```
+
+## `update()` admits only the generator token shape
+
+**What was:** `update()` checked a token passed explicitly against a
+32-byte floor, a header-cap ceiling, and a character-diversity floor -
+a token of any other shape (a passphrase, a base64 string, a shorter
+hex string) was accepted if it cleared those bounds.
+
+**What is now:** the shape is one: exactly 64 lowercase hex
+characters, the shape `generateBridgeToken` produces
+(`^[0-9a-f]{64}$`), still above the standing diversity floor.
+Anything else throws `ArgumentError` at set time naming the byte
+length and `generateBridgeToken` - never the token itself. The shape
+is not cosmetic: the pairing proofs derive their HMAC key from the
+token's raw bytes decoded from that hex, so a token of any other shape
+could never match a request.
+
+**And the rule that keeps an upgrade safe, stated plainly: a token
+saved from 0.1.x that does not match the generator shape keeps working
+until it is rotated.** `updateFromSaved` refuses no legitimate saved
+state: a saved short token and a saved over-cap token boot the layer
+inert with their standing warnings as before, and every other saved
+non-generator shape loads active with one rotation warning - so a host
+that upgrades and boots does not lock its pages or its clients out.
+Rotating that token with `generateBridgeToken()` is the upgrade duty:
+generate, persist it over the old secret, and hand the new value to
+the clients that carry it:
+
+```dart
+import 'package:localhost_bridge/localhost_bridge.dart';
+
+// The upgrade rotation: the only shape update() admits, persisted over
+// the 0.1.x token and handed to the clients out-of-band.
+final token = generateBridgeToken();
+protection.update(token: token);
 ```
