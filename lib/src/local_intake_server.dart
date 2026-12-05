@@ -5024,18 +5024,9 @@ class LocalIntakeServer {
       );
     }
     // معرف الارتباط على قناة التوكن: حقل اختياري في رسالة الكائن —
-    // الحاضر يفحص عقد الشرف والمخالف يرد bad_request والقناة تبقى
-    // مفتوحة لأمر تالٍ، والغائب يولَّد كما اليوم ولا يدخل السجل
+    // الحاضر يمر كما كُتب مهما كان شكله (فحص الشكل ليس في هذا المسار)،
+    // والغائب يولَّد كما اليوم ولا يدخل السجل
     final clientCid = _wsMessageCid(body);
-    if (clientCid != null && !_cidAllowed.hasMatch(clientCid)) {
-      return _wsReplyOnce(
-        ws,
-        'bad_request',
-        'Message correlationId violates the id contract - use only '
-            'letters, digits, dots, underscores and hyphens (up to 128 '
-            'characters)',
-      );
-    }
     // سقف العمل الحي: نفس بوابته في الرد الواحد — اليتامى والمقاعد
     // ميزانية واحدة، وفوقها الرفض برمزه والقناة تبقى حية لأمرٍ تالٍ
     if (_activeRequests + _activeOrphans > config.maxConcurrentRequests) {
