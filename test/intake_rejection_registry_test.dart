@@ -1102,8 +1102,8 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 409 - the server-side dedup ledger: a retry racing a running command
-  // (a pinned handler) reads the race refusal
+  // 409 — سجل منع التكرار الخادمي: التكرار الذي يسبق الأمر الجاري
+  // (المعالج المعلق) يقرأ رفض التسابق
   cases.add((
     code: 'duplicate_in_flight',
     preBody: false,
@@ -1141,8 +1141,8 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 409 - a reply over the 4 KiB storage bound: the verdict alone is
-  // stored, and the retry reads duplicate_settled (no second execution)
+  // 409 — رد فوق حد تخزين 4 ك.ب: الحكم وحده ما يخزن، والإعادة
+  // تقرأ duplicate_settled (لا تنفيذ ثانية)
   cases.add((
     code: 'duplicate_settled',
     preBody: false,
@@ -1168,7 +1168,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 409 - the same correlation id over a different request fingerprint
+  // 409 — المعرف نفسه فوق بصمة طلب مختلفة
   cases.add((
     code: 'correlation_id_reused',
     preBody: false,
@@ -1189,14 +1189,17 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 503 - the source share pinned by running entries: the flood refuses
-  // and no settled entry is ever evicted
+  // 503 — حصة المصدر مثبتة بمداخل جارية: الفيض يُرفض
+  // ولا منتهٍ يُطرد أبداً
   cases.add((
     code: 'ledger_full',
     preBody: false,
     run: () async {
       final gates = List.generate(256, (_) => Completer<CommandOutcome>());
       var served = 0;
+      // حاجز حتمي: يكتمل لحظة دخول النداء الأخير من الحصة للمعالج —
+      // فالفيض لا يُرسل قبل امتلاء الحصة فعلاً بلا نوم ولا سباق
+      final sharePinned = Completer<void>();
       final srv = await _listen(
         _server(
           pr: _allowlist(),
@@ -1206,6 +1209,9 @@ List<_Scenario> _scenarios() {
           ),
           onCommand: (cmd) async {
             final slot = served++;
+            if (slot == gates.length - 1 && !sharePinned.isCompleted) {
+              sharePinned.complete();
+            }
             if (slot < gates.length) return gates[slot].future;
             return const CommandOutcome(ok: true);
           },
@@ -1226,6 +1232,8 @@ List<_Scenario> _scenarios() {
           ),
         );
       }
+      // الحاجز قبل الفيض: الحصة ممتلئة بالمداخل الجارية فعلاً
+      await sharePinned.future;
       final overflow = await _Link.openFull(
         srv.port,
         _head(
@@ -1247,8 +1255,8 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 503 - the pairing replay memory past its cap: the newest proof
-  // refuses (four paired origins fill the four 1,024 shares)
+  // 503 — ذاكرة إعادة الاقتران فوق سقفها: الإثبات الأحدث
+  // هو المرفوض (أربعة اقترانات تمتلئ حصص 1,024 الأربع)
   cases.add((
     code: 'replay_memory_full',
     preBody: false,

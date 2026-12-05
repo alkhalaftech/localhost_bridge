@@ -537,9 +537,10 @@ of 4,096 evicts the oldest settled entry anywhere. **The stated
 cost:** a retry of a command whose entry was evicted executes that
 command again - from the same source after 256 newer commands, from
 other sources when other sources fill the global cap. Entries live
-two minutes on the same wall clock that judges pairing-stamp
-freshness, and the pairing replay memory refuses past its own 4,096
-cap with a 1,024-per-pairing share the same way. A retry reads the
+ten minutes on the ledger's own monotonic clock - independent of
+the wall clock - while the pairing replay memory keeps its separate
+120-second wall-clock window and refuses past its own 4,096 cap with
+a 1,024-per-pairing share. A retry reads the
 stored reply - a command never runs twice while its entry lives.
 Requests without a client correlation id keep a generated id and
 never enter the ledger. Turn the whole ledger off with

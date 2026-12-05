@@ -34,7 +34,8 @@ itself: one second for `duplicate_in_flight` and for the capacity
 refusals, and - for the pairing replay memory - the time to the
 governing oldest entry's expiry.
 
-**The stated cost of eviction, plainly:** entries live two minutes.
+**The stated cost of eviction, plainly:** entries live ten minutes on
+the ledger's own monotonic clock - independent of the wall clock.
 When a source's share fills (256 entries), its own oldest settled entry
 is evicted to make room - so a retry of that evicted command executes
 it again; from one source that happens only after it sent 256 newer

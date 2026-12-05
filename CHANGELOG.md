@@ -15,7 +15,9 @@
   evicts the oldest settled entry anywhere, and the stated cost is real -
   a retry of a command whose entry was evicted executes it again (from
   the same source after 256 newer commands, from other sources when other
-  sources fill the global cap). Entries live two minutes; the pairing
+  sources fill the global cap). Entries live ten minutes on the
+  ledger's own monotonic clock - independent of the wall clock - and
+  the pairing
   replay memory is a separate memory that refuses past its own cap
   (`503 replay_memory_full`). Requests without a client id keep their
   generated id and never enter the ledger, and the pairing channel's
