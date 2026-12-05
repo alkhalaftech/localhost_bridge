@@ -356,16 +356,24 @@
   `TrustedCommand.admission` delivers that record to the host, and
   `intakeRejectionRegistry` is the single table behind every rejection
   code on the wire.
-- API: two public readers over the new facts - `IntakeProtection.pairingQualified(origin)`
-  (the same qualification the pairing door reads: the list with its
-  remembered always-allow consents, the bridge's own served origin
-  while the local-pages option is armed, or the hardened allow-all
-  shape - discovery deliberately absent) so a host can judge a page's
-  pairing eligibility before it opens the door, and
+- API: three public readers over the new facts -
+  `IntakeProtection.pairingQualified(origin)` (the same qualification the
+  pairing door reads: the list with its remembered always-allow consents,
+  the bridge's own served origin while the local-pages option is armed,
+  or the hardened allow-all shape - discovery deliberately absent) so a
+  host can judge a page's pairing eligibility before it opens the door,
   `IntakeAdmission.provesBody(bodyBytes)` (true when the record's
   deferred pairing proof verifies over exactly these body bytes; false
   settles nothing, and a success is sticky for the record's life) so
-  deferred-proof hosts verify at the moment the body is in hand.
+  deferred-proof hosts verify at the moment the body is in hand, and
+  `IntakeAdmission.awaitsBodyProof` (true from admission until the record
+  settles when its pairing proof was built with `proofBodySha256` null
+  after the pre-body checks cleared - it stays true on a proven body,
+  and it is false after settle and for every verdict that needs no body:
+  a token admission, a rejection, a proof verified in place) so a host
+  driving `admit()` on its own server knows it owes the record a
+  `provesBody` before `settle` - settle throws `StateError` on a record
+  still awaiting its body proof.
 - Behavior: a `413` over an unread body writes the reply and flushes
   before the write side closes - the sender reads the code even when it
   never stops sending, the seat frees at the reply, and the remaining

@@ -646,6 +646,47 @@ server.listen((request) async {
 });
 ```
 
+### Driving the intake yourself: admit(), the deferred proof, and settle
+
+The doors the package owns - `handleHostRequest`, the private listener,
+the paired channel - admit, verify, and settle every request themselves,
+so none of this concerns a host that forwards through them. It concerns
+the host that calls `IntakeProtection.admit()` directly on its own
+transport. `admit()` answers one `IntakeAdmission` record, and when the
+record was built from a `pairingProof` without `proofBodySha256`, only
+the pre-body checks ran at admit time (shape, id, expiry, origin, stamp,
+replay) - the signature half is deferred to the request body bytes that
+actually arrive. Read `admission.awaitsBodyProof` to know which record
+you hold: it is true from admission until the record settles for such a
+deferred proof (and it stays true once the body has proven itself - only
+the settle ends the wait), and it is false after settle and for every
+verdict that needs no body: a token admission, a rejection, a proof
+verified in place. A true value means the record still owes its proof:
+call `provesBody()` with the body bytes exactly as they arrived, and
+only settle once they verify - a settle on a record still awaiting its
+proof throws `StateError`, and settling past a failed proof would accept
+a signature that was never judged.
+
+```dart
+final admission = await protection.admit(
+  origin: origin,
+  bridgeToken: token,
+  pairingProof: proof, // no proofBodySha256 here: this door has not
+                       // read the body yet, so it cannot hash it
+);
+if (admission.awaitsBodyProof) {
+  if (!admission.provesBody(bodyBytes)) {
+    // false settles nothing: reply the standing refusal and drop the
+    // record - no replay stamp, no quota seat, no security line
+    return;
+  }
+}
+admission.settle(); // StateError while the proof is still owed
+if (admission.rejection != null) {
+  // reply with admission.rejection's status, code, and message
+}
+```
+
 ## The local pages (an optional page from memory)
 
 A host without a UI - a CLI tool, a service - has nowhere to show a
