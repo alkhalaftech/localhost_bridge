@@ -787,6 +787,13 @@ SecurityContext _labTlsContext() => SecurityContext()
 const Duration _browserCaptureCeiling = Duration(seconds: 30);
 const Duration _browserRunWait = Duration(seconds: 90);
 
+// مهلة أمان حاجز التحليل الحقيقي (سكربت /hold.js في خادم مختبر القناة
+// المقترنة): فوق صمّام القصة ذاته (خمس عشرة ثانية) كي يُسبق إفراجُه
+// دوماً في قصةٍ تعلّقت، ودون سقف الالتقاط (ثلاثون ثانية) كي يقعَ حدثُ
+// load ويُلتقطَ الـDOMُ قبل أن يقطعَ السقفُ الجولةَ — إن ماتت القصةُ
+// قبل أن تعلنَ نهايتَها فرُحلُّ الحاجزِ صادقٌ مسمّى لا تعليقٌ صامت
+const Duration _holdSafetyTimeout = Duration(seconds: 25);
+
 /// The one budget of every browser scene: above the whole wait of the largest
 /// scene the lab has (two browser runs), the wire checks after them, and the
 /// teardown. A run the browser itself bounded is never cut by the test before
@@ -802,10 +809,18 @@ void scene(String name, Future<void> Function() body, {String? skip}) =>
 
 /// Drives the real browser headlessly over the lab page and returns the
 /// dumped DOM: scripts run, virtual time advances the page's async work,
-/// then the serialized DOM is printed to stdout. Every run prints one
-/// `LAB-RUN:` line naming its evidence file and its wall time. When
-/// BRIDGE_LAB_EVIDENCE_DIR is set, the full dump is also written there
-/// verbatim (one file per call).
+/// then the serialized DOM is printed to stdout. With [virtualTime] false
+/// no budget is handed at all: the page then lives on real time end to
+/// end, the DOM is serialized once the page's `load` event fires, and
+/// the capture ceiling (`--timeout`) stays the last guard over a page
+/// that never finishes. A real-time scene must therefore keep the
+/// capture behind a real parsing barrier - a `<script src>` in the page
+/// body that the page server answers only after the story announces its
+/// end (or after a named safety timeout below the capture ceiling) - so
+/// `load` cannot fire before the story's marks are in the DOM. Every
+/// run prints one `LAB-RUN:` line naming its evidence file and its wall
+/// time. When BRIDGE_LAB_EVIDENCE_DIR is set, the full dump is also
+/// written there verbatim (one file per call).
 Future<String> _dumpDom(
   String url,
   String evidenceFile, {
@@ -838,9 +853,12 @@ Future<String> _dumpDom(
         // الوثائق الرسمية (انظر ترويسة الملف)
         '--dump-dom',
         // الوقت الافتراضي يُشغَّل للأموام التي تثبته شبكياً (fetch
-        // يوقفه) — قناة الويب سوكيت لا توقفه فيسبق الساعةُ الحقيقيةُ
-        // المرورَ فعلاً فيجري المشهدان على الزمن الحقيقي وسقف
-        // الالتقاط الحقيقي يحرسها
+        // يوقفه) — قناة الويب سوكيت لا توقفه، وإرسالُ الصفحة إلى
+        // الخادم تحت الساعة المحجوزة مترددٌ على هذا المضيف. فبوضع
+        // [virtualTime] زائفاً لا تُسلَّم ميزانيةٌ أصلاً: القصة كلها
+        // تجري بالزمن الحقيقي وسقف الالتقاط هو الحارس الأخير، وحاجزُ
+        // تحليلٍ حقيقي في متن الصفحة (سكربت لا يُجاب حتى نهاية
+        // القصة) يمنع حدث load قبل علامات القصة
         if (virtualTime) '--virtual-time-budget=$virtualTimeBudgetMs',
         '--timeout=${_browserCaptureCeiling.inMilliseconds}',
         url,
@@ -1522,9 +1540,10 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
 
 (async () => {
   mark('LAB-WSPAIR-PAGE-ORIGIN:' + location.origin);
-  // طور الاقتران على قصته القائمة: جلبٌ ونومٌ افتراضي بلا مثبّت زمن —
-  // لا جلباً معلقاً يمسك الساعة هنا فالنوم الافتراضي يمرّ تحت الميزانية
-  // وتكتمل قصة الاقتران قبل أن يبدأ حامل زمن القناة
+  // طور الاقتران على قصته القائمة: جلبٌ ونومٌ حقيقيان — الصفحة كلها
+  // على الزمن الحقيقي في هذا المشهد فلا ميزانية زمن افتراضي ولا ساعة
+  // محجوزة تردّ إرسالاً، وكل علامات القصة تسبق حدث load بحاجز
+  // التحليل الحقيقي في متن الصفحة (سكربت /hold.js)
   const RESEND_LIMIT = 5;
   const RESEND_GAP_MS = 250;
   const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1560,38 +1579,38 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
     mark('LAB-WSPAIR:PAIR-UNRESOLVED:' + (pairRes ? pairRes.status : 'none'));
     return;
   }
-  // مثبّت الزمن الافتراضي لطور القناة وحده: لا حامل قبل هذه اللحظة كي
-  // لا يجمّد ساعةَ نومِ إعادة الإرسال الافتراضية أعلاه، والجلب المعلق
-  // من هنا يمسك الساعة كي تعبر إطارات القناة الحقيقية إلى الصفحة قبل
-  // التقاط الـDOM — فالقناة سوكيت لا يوقف الزمن الافتراضي بنفسه
-  // (ترويسة الملف)
-  const waiter = fetch('/ws-wait').catch(function () {});
   // القناة المقترنة: الاعتماد بإثبات جسم الفراغ ثم الأغلفة الموقَّعة
   const ws = new WebSocket(WS_URL);
-  // الصمّام الصادق لمليئة القناة: مؤقت افتراضي مسمّى لا يمرّ ما دام
-  // الحامل معلقاً فالساعة مجمّدة، وإن انكسر الحجز وتحرّكت الساعة علّم
-  // علامة العطل بالاسم وأغلق القناة فتُيقَظ القصة الموقوفة على ردٍّ
-  // لا يأتي بدل خمودٍ صامت يُقرأ من الـDOM الملتقط. وعتبته فوق أي
-  // مرورٍ شرعيٍّ للطور (الساعة لا تتحرك طوال حيازة الحامل) ودون
-  // ميزانية الزمن الافتراضي كي يُقرأ قبل الالتقاط، ويُفكّ قبل نهاية
+  // الصمّام الصادق لقصة تعلّقت: مؤقت حقيقي مسمّى فوق أي مرورٍ شرعيٍّ
+  // للطور (القصة كلها بالزمن الحقيقي أقل من ثوانٍ) ودون مهلة أمان
+  // حاجز التحليل كي يُقرأ إن وقع قبل الالتقاط. إن توقف انتظارٌ على
+  // ردٍّ لا يأتي علّمَ الصمّامُ علامتَه بالاسم وأغلق القناة فتُيقَظ
+  // الانتظاراتُ الموقوفة على null بدل خمودٍ صامت، ويُفكّ قبل نهاية
   // القصة فلا يعلّم في نجاحها أبداً
   const WAIT_GUARD_MS = 15000;
   const waitGuard = setTimeout(function () {
     mark('LAB-WSPAIR:WAIT-TIMEOUT');
     try { ws.close(); } catch (e) {}
   }, WAIT_GUARD_MS);
+  // عدّ الردود بلا ازدواج: الإطارُ الذي يصل والمنتظرُ موقوفٌ يُسلَّم
+  // للمنتظرِ وحده لا للطابورِ معه، وما يصلُ بلا منتظرٍ ينتظرُ في
+  // الطابور، وبعد الإغلاق كلُّ انتظارٍ يحلُّ null فوراً ولا يعلق —
+  // فكلُّ علامةٍ تقرأُ ردَّها هي: CMD ردَّ الأمر، وSWAP ردَّ غلافه،
+  // وREPLAY ردَّ الغلاف الأسير، وSTILL-OPEN ردَّ الأمر الأخير
   const replies = [];
   let wake = null;
+  let channelClosed = false;
   ws.onmessage = function (e) {
-    replies.push(e.data);
     if (wake) { const w = wake; wake = null; w(e.data); }
+    else { replies.push(e.data); }
   };
   ws.onclose = function () {
-    replies.push(null);
+    channelClosed = true;
     if (wake) { const w = wake; wake = null; w(null); }
   };
   const nextReply = () => new Promise((resolve) => {
-    if (replies.length > 0) { const r = replies.shift(); resolve(r); }
+    if (replies.length > 0) { resolve(replies.shift()); }
+    else if (channelClosed) { resolve(null); }
     else { wake = resolve; }
   });
   try {
@@ -1660,12 +1679,15 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
   } catch (browserError) {
     mark('LAB-WSPAIR:THREW');
   }
-  // فكّ الصمّام قبل نهاية القصة: التحرك الافتراضي بعد تحرير الحامل لا
-  // يجد صمّاماً حياً فلا يعلّم قصةً نجحت
+  // فكّ الصمّام قبل نهاية القصة: مؤقتٌ حيٌّ بعد هنا لا يجد قصةً
+  // معلّقةَ يعلّمها فلا يعلّم قصةً نجحت
   clearTimeout(waitGuard);
-  await fetch('/ws-done').catch(function () {});
-  await waiter;
   mark('LAB-WSPAIR-END');
+  // إعلانُ نهايةِ القصةِ بعدَ علامتِها الختاميةِ مباشرةً: لا يُفرَجُ
+  // عن حاجزِ التحليلِ الحقيقي (/hold.js) إلا به، فلا يمكن أن يقعَ
+  // حدثُ load قبل أن تكونَ علاماتُ القصةِ كلُّها في الـDOMِ — ولا
+  // حاجةَ لانتظارِ جوابِ الإعلانِ نفسِه هنا
+  await fetch('/ws-done').catch(function () {});
   if (REPORT) {
     try {
       await fetch('/lab-report', {
@@ -1679,6 +1701,7 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
   }
 })();
 </script>
+<script src="/hold.js"></script>
 </body>
 </html>
 ''';
@@ -1712,16 +1735,24 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
     final html = pairedChannelPageOf(bridgePort: bridgePort, code: offer.code);
     final storyDone = Completer<void>();
     pageServer.listen((request) async {
-      if (request.uri.path == '/ws-wait') {
-        // يمسك الجلب حتى تعبر علامات القصة الحقيقية كلها (أو مهلة
-        // حقيقية تحرره فالفشل صادق لا معلق)
+      if (request.uri.path == '/hold.js') {
+        // حاجز التحليل الحقيقي: سكربتُ متنِ الصفحة بلا async ولا defer
+        // لا يُجابُ حتى تعلنَ القصةُ نهايتَها (/ws-done) أو تنقضيَ
+        // مهلةُ الأمانِ المسمّاة (_holdSafetyTimeout — فوق صمّام
+        // القصة ودون سقف الالتقاط) — فلا يقعُ حدثُ load ولا يُلتقطُ
+        // الـDOMُ قبلَ علاماتِ القصة، والقصةُ كلُّها بالزمنِ الحقيقي
         try {
-          await storyDone.future.timeout(const Duration(seconds: 20));
+          await storyDone.future.timeout(_holdSafetyTimeout);
         } on TimeoutException {
-          // القصة لم تُعلن نهايتها: حرر الجلب ليكمل المتصفح بالفشل الصادق
+          // القصة لم تعلن نهايتها أبداً (ماتت قبل إعلانها): حرر
+          // السكربت كي يقع load ويُلتقط الـDOM بما فيه ما وصل من
+          // علامات — الفشل صادق لا معلق
         }
-        request.response.headers.contentType = ContentType.json;
-        request.response.write('{"waited":true}');
+        request.response.headers.contentType = ContentType(
+          'text',
+          'javascript',
+        );
+        request.response.write('// the story announced its end\n');
         await request.response.close();
         return;
       }
@@ -1758,7 +1789,7 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       await _dumpDom(
         'http://127.0.0.1:$pagePort/',
         'j4-paired-channel-dom.txt',
-        virtualTimeBudgetMs: 60000,
+        virtualTime: false,
       ),
     );
     expect(
@@ -1817,10 +1848,9 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       dom,
       isNot(contains('LAB-WSPAIR:WAIT-TIMEOUT\n')),
       reason:
-          'the hold on the virtual clock never broke mid-story: the '
-          'named guard timer can only fire when the clock resumes '
-          'before the channel story disarms it, and its mark names the '
-          'broken hold instead of a silent dormancy',
+          'the real-time story never hung mid-phase: the named guard '
+          'fires only when a wait stopped on a reply that never came, '
+          'and its mark names the stall instead of a silent dormancy',
     );
   });
 
