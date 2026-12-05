@@ -80,6 +80,38 @@ Future<(IntakeProtection, String, String)> _strictPaired({_Rec? rec}) async {
   return (protection, out.token!, out.pairingId!);
 }
 
+/// Several paired origins over ONE protection - one replay cache behind
+/// them all (the per-pairing share and the global cap both live in that
+/// one cache).
+Future<(IntakeProtection, List<(String, String)>)> _strictPairedPool({
+  _Rec? rec,
+  required int count,
+}) async {
+  final protection = IntakeProtection(telemetry: rec, nowMs: () => _clockMs[0])
+    ..update(
+      policy: const OriginPolicy(
+        allowed: ['https://portal.example'],
+        requireOriginWithToken: true,
+        listedPerOriginPerMinute: 0,
+      ),
+      token: _t64,
+    )
+    ..enablePairing(onPairingRequest: (request) => true);
+  final members = <(String, String)>[];
+  for (var i = 0; i < count; i++) {
+    final offer = protection.startPairing();
+    final out = await protection.pair(
+      origin: 'https://portal.example',
+      code: offer.code,
+    );
+    if (out.rejection != null || out.token == null) {
+      throw StateError('witness setup failed: ${out.rejection?.code}');
+    }
+    members.add((out.token!, out.pairingId!));
+  }
+  return (protection, members);
+}
+
 // تجزئة الجسم سداسياً صغيراً — سطر الجسم الأخير في canonical، وما
 // توقّعَ عليه التوقيع هو ما تُحكَم به provesBody أو الوسط الممرَّر
 String _bodySha(String body) => hexEncode(sha256(utf8.encode(body)));
@@ -469,12 +501,17 @@ void main() {
 
   test('the replay cache is capped at 4,096 entries: a stamp flood never '
       'opens a replay window', () async {
-    final (pr, token, pairingId) = await _strictPaired();
+    final rec = _Rec();
+    final (pr, members) = await _strictPairedPool(rec: rec, count: 4);
+    // فيض موزع على أربعة اقترانات: حصة المعرف 1,024 تمتلئ بأربعة كاملة
+    // فالفيض التالي يرد على السقف الكلي — موضوع هذا الشاهد هو السقف
+    // (حصة المعرف وحدها شاهد ملف ذاكرة الإعادة المخصص)
     // طوابع فريدة محكومة داخل نافذة الانحراف: كل توقيع صحيح يسجل طابعه
     final base = DateTime.now().millisecondsSinceEpoch;
     var accepted = 0;
     IntakeRejection? full;
     for (var i = 0; i < 4100; i++) {
+      final (token, pairingId) = members[i % members.length];
       final a = await pr.admit(
         origin: 'https://portal.example',
         pairingProof: _sign(
@@ -516,9 +553,10 @@ void main() {
     // والطابع خارج نافذة الانحراف يرفض من فحص الانحراف — النضارة تحكم
     // قبل أي ذاكرة (الفيضان لا يفتح نافذة إعادة أيا كان مصيره
     // بالذاكرة، وبلا طرد فما خُزن باقٍ بذاكرة الإعادة)
+    final (c0Token, c0PairingId) = members[0];
     final evicted = _sign(
-      token: token,
-      pairingId: pairingId,
+      token: c0Token,
+      pairingId: c0PairingId,
       correlationId: 'c0',
       stampOverride: base - 65_000,
     );
