@@ -1,5 +1,5 @@
 // خيار مجلد مقبس يونكس: الجسر يولد بنفسه مجلداً خاصاً باسم
-// localhost_bridge- داخل الأب الذي يسميه المضيف، ويضيقه إلى المالك
+// lb- داخل الأب الذي يسميه المضيف، ويضيقه إلى المالك
 // وحده (0700) ويتحقق من الصلاحية الفعلية قبل أي ربط، ويخدم مقبس
 // bridge.sock من داخله. بوابة الأب ترفض المسار الغائب والملف العادي
 // والأب القابل للكتابة لغير مالكه بلا بت الالتصاق (S_ISVTX) — شكل
@@ -44,10 +44,13 @@ Future<LocalIntakeServer> _startServer(String cid, String parentPath) async {
 }
 
 // أثر الحزمة داخل الأب: مدخلاته من مجلاته الخاصة — فارغٌ بعد كل رفع
-// ناجح، ومجلد واحد أثناء الاستماع
+// ناجح، ومجلد واحد أثناء الاستماع. والمطابقة باسم المدخل الأخير لا
+// بالمسار الكامل: أب الشاهد نفسه يحمل سابقة تمهيد تبدأ بـlb- فلو مُطِق
+// المسارُ كاملاً دخل كلُّ دخيل مطابقةً كاذبة — والمطابقة هنا ما يولده
+// الجسر حصراً (lb- ثم لاحقة عشوائية)
 List<FileSystemEntity> _packageEntries(Directory parent) => parent
     .listSync()
-    .where((e) => e.path.contains('localhost_bridge-'))
+    .where((e) => e.path.split(Platform.pathSeparator).last.startsWith('lb-'))
     .toList();
 
 void main() {
@@ -80,7 +83,7 @@ void main() {
               .split(Platform.pathSeparator)
               .where((s) => s.isNotEmpty)
               .last,
-          startsWith('localhost_bridge-'),
+          startsWith('lb-'),
           reason: 'the private directory carries the package prefix',
         );
         expect(

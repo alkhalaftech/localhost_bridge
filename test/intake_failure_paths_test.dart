@@ -241,7 +241,7 @@ void main() {
       return;
     }
     // حقن فشل الحارس بلا مس الأداة: مجلد المقبس الخاص يولد داخل مجلد
-    // الشاهد (بسابقة localhost_bridge-) ثم يولد المقبس ملفاً لحظة ربطه —
+    // الشاهد (بسابقة lb-) ثم يولد المقبس ملفاً لحظة ربطه —
     // المرقاب يلمح المجلد ثم الولادة ويزرع مكانها ملفاً عادياً فيقرأ
     // الحارس نمطاً غير مقبس فيرجع false ويمشي مسار الفشل حتماً. والحالة
     // الفائتة الوحيدة (حسم الحارس قبل الزرع) تجعل البدء ينجح فيفشل
@@ -256,8 +256,12 @@ void main() {
       while (sw.elapsed < limit) {
         if (socketDir == null) {
           for (final entry in parent.listSync()) {
-            if (entry.statSync().type == FileSystemEntityType.directory &&
-                entry.path.contains('localhost_bridge-')) {
+            // المطابقة باسم المدخل الأخير: أب الشاهد نفسه يحمل سابقة
+            // تمهيد تبدأ بـlb- فاحتواء المسار كان يطابق كل دخيل كذباً
+            final isPackageDir =
+                entry.statSync().type == FileSystemEntityType.directory &&
+                entry.path.split(Platform.pathSeparator).last.startsWith('lb-');
+            if (isPackageDir) {
               socketDir = entry as Directory;
               break;
             }
@@ -329,7 +333,9 @@ void main() {
       // الملف المزروع داخل مجلد الحزمة الخاص فيرفعه الرفعُ الشجري
       // مع فشل الربط فلا تنظيف يدوي هنا — والأب يبقى خالياً
       expect(
-        dir.listSync().where((e) => e.path.contains('localhost_bridge-')),
+        dir.listSync().where(
+          (e) => e.path.split(Platform.pathSeparator).last.startsWith('lb-'),
+        ),
         isEmpty,
         reason:
             'attempt $attempt: the failed bind lifts the private '

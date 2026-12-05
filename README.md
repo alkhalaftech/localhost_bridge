@@ -725,8 +725,11 @@ keeps serving on `127.0.0.1` alone.
 **The optional unix-socket listener** (Linux and macOS only) —
 `BridgeConfig.unixSocketDir: "/run/myapp"` also serves HTTP for local
 CLI clients: the bridge creates a private socket directory inside the
-named parent (`localhost_bridge-…`, via `Directory.createTemp`) and
-binds `bridge.sock` there. The socket file's owner-only permissions
+named parent (`lb-…`, via `Directory.createTemp`) and binds
+`bridge.sock` there. The total socket path is bounded by the system's
+unix-socket path limit (about 104 characters on macOS), and the
+bridge keeps its share of that budget small — `lb-` plus six random
+characters plus `bridge.sock`. The socket file's owner-only permissions
 (mode 0600, enforced at bind by the system `/bin/chmod` at its full
 path and verified by reading the file's actual mode before anything
 is served) are the transport boundary, and the private directory

@@ -126,7 +126,10 @@ class BridgeConfig {
   /// The optional unix-domain-socket listener (Linux and macOS only) -
   /// when non-null, `start` creates the socket home itself: a fresh
   /// private directory inside the parent this option names (created with
-  /// the `localhost_bridge-` prefix), tightened to owner-only mode 0700
+  /// the short `lb-` prefix - the total socket path is bounded by the
+  /// system's unix-socket path limit, about 104 characters on macOS,
+  /// and the bridge keeps its share of that budget small), tightened to
+  /// owner-only mode 0700
   /// with the system `/bin/chmod` at its full path and verified by
   /// reading the actual mode back before anything binds, and an HTTP
   /// listener then binds on the socket file named `bridge.sock` inside

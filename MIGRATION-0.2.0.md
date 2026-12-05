@@ -251,7 +251,7 @@ the start.
 
 **What is now:** `BridgeConfig.unixSocketDir` names a parent
 directory, and the bridge builds the boundary itself: it creates a
-private subdirectory inside the parent (`localhost_bridge-…`, via
+private subdirectory inside the parent (`lb-…`, via
 `Directory.createTemp`), tightens it to mode 0700 with the system
 `/bin/chmod` and verifies the actual mode before anything binds, and
 binds `bridge.sock` inside it under the standing owner-only guard

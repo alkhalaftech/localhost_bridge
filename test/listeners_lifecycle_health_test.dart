@@ -476,12 +476,17 @@ void main() {
     // الجديد منه فقط — نظافة بيئة مشتركة شأن الشاهد
     final before = parent
         .listSync()
-        .where((e) => e.path.contains('localhost_bridge-'))
+        .where(
+          (e) => e.path.split(Platform.pathSeparator).last.startsWith('lb-'),
+        )
         .toSet();
     addTearDown(() async {
       for (final entry in parent!.listSync()) {
-        if (entry.path.contains('localhost_bridge-') &&
-            !before.contains(entry)) {
+        final isPackageEntry = entry.path
+            .split(Platform.pathSeparator)
+            .last
+            .startsWith('lb-');
+        if (isPackageEntry && !before.contains(entry)) {
           try {
             await entry.delete(recursive: true);
           } on Object {
@@ -577,12 +582,17 @@ void main() {
     // فقط — نظافة بيئة مشتركة شأن الشاهد
     final before = parent
         .listSync()
-        .where((e) => e.path.contains('localhost_bridge-'))
+        .where(
+          (e) => e.path.split(Platform.pathSeparator).last.startsWith('lb-'),
+        )
         .toSet();
     addTearDown(() async {
       for (final entry in parent!.listSync()) {
-        if (entry.path.contains('localhost_bridge-') &&
-            !before.contains(entry)) {
+        final isPackageEntry = entry.path
+            .split(Platform.pathSeparator)
+            .last
+            .startsWith('lb-');
+        if (isPackageEntry && !before.contains(entry)) {
           try {
             await entry.delete(recursive: true);
           } on Object {
@@ -617,7 +627,9 @@ void main() {
     expect(
       parent
           .listSync()
-          .where((e) => e.path.contains('localhost_bridge-'))
+          .where(
+            (e) => e.path.split(Platform.pathSeparator).last.startsWith('lb-'),
+          )
           .where((e) => !before.contains(e)),
       isEmpty,
       reason:

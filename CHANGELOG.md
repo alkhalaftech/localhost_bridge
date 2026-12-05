@@ -83,7 +83,7 @@
   `BridgeConfig.unixSocketPath` (a full socket file path the host
   prepared) is replaced by `BridgeConfig.unixSocketDir`: the bridge
   creates a private subdirectory inside the named parent
-  (`localhost_bridge-…`, via `Directory.createTemp`), tightens it to
+  (`lb-…`, via `Directory.createTemp`), tightens it to
   mode 0700 with the system `/bin/chmod` and verifies the actual mode
   before anything binds, then binds `bridge.sock` inside it under the
   standing owner-only guard. The live socket path reads as the new
@@ -241,7 +241,7 @@
 - API: an optional unix-socket listener - `BridgeConfig.unixSocketDir`
   (default off; Linux and macOS) also serves HTTP for local CLI
   clients: the bridge creates a private socket directory inside the
-  named parent (`localhost_bridge-…`, via `Directory.createTemp`) and
+  named parent (`lb-…`, via `Directory.createTemp`) and
   binds `bridge.sock` there. The socket file's owner-only permissions
   (mode 0600, enforced by the system `/bin/chmod` at its full path and
   verified by reading the actual file mode before anything is served)
