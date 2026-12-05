@@ -37,6 +37,28 @@ class _Harness {
     }
     gates.clear();
   }
+
+  // حاجز حتمي: يكتمل لحظة وصول التقاط الفرق إلى العدد المطلوب — بلا
+  // نوم ولا اعتماد على سرعة المشغل. كل نداء للقبول يشعل الحواجز
+  // المستوفاة فوقه
+  final _captureWatchers = <(int, Completer<void>)>[];
+
+  Future<void> waitCaptured(int count) {
+    if (captured.length >= count) return Future<void>.value();
+    final completer = Completer<void>();
+    _captureWatchers.add((count, completer));
+    return completer.future;
+  }
+
+  void _pumpCaptureWatchers() {
+    _captureWatchers.removeWhere((watch) {
+      if (captured.length >= watch.$1) {
+        if (!watch.$2.isCompleted) watch.$2.complete();
+        return true;
+      }
+      return false;
+    });
+  }
 }
 
 LocalIntakeServer _server(
@@ -66,6 +88,7 @@ LocalIntakeServer _server(
     ),
     onCommand: (cmd) async {
       h.captured.add(cmd);
+      h._pumpCaptureWatchers();
       if (h.gates.isNotEmpty) {
         return h.gates.removeAt(0).future;
       }
@@ -186,8 +209,9 @@ void main() {
         for (var i = 1; i <= 16; i++)
           _send(client, port, cid: 'gate$i', body: 'held-$i'),
       ];
-      // الستة عشر أخذت مقاعدها ومداخلها جارية في السجل
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // الستة عشر أخذت مقاعدها ومداخلها جارية في السجل — حاجز حتمي
+      // على التقاط الفرق لا نوم
+      await h.waitCaptured(16);
       final (overflowRes, overflowBody) = await _send(
         client,
         port,
@@ -264,7 +288,9 @@ void main() {
     try {
       h.armGates(1);
       final first = _send(client, port, cid: 'race', body: 'ping');
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // حاجز حتمي: المدخل الأول أُنشئ (الفحص يسبق التقاط المعالج) —
+      // فالتكرار يصل إلى جارٍ مؤكد لا سباق توقيت
+      await h.waitCaptured(1);
       final (dupRes, dupBody) = await _send(
         client,
         port,
@@ -340,7 +366,13 @@ void main() {
   test('a 5 KiB reply is not stored: the retry reads 409 duplicate_settled '
       'and the handler never runs twice', () async {
     final h = _Harness();
-    final srv = _server(h);
+    // الرد بجسمه هو ما يقاس على الحد: 5 ك.ب من البيانات فوق 4 ك.ب —
+    // الرد الافتراضي الصغير كان سيمر الحد فيجعل الشاهد جوفاء
+    final srv = _server(
+      h,
+      customReply: (invocation, cmd) =>
+          CommandOutcome(ok: true, data: {'blob': 'y' * 5120}),
+    );
     final port = await srv.start(preferredPort: 0);
     final client = _client();
     try {
@@ -543,7 +575,8 @@ void main() {
         for (var i = 1; i <= 256; i++)
           _send(client, port, cid: 'pinned$i', body: 'held-$i'),
       ];
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      // حاجز حتمي: الـ256 كلها في المعالج ومداخلها جارية قبل الفيض
+      await h.waitCaptured(256);
       final (fullRes, fullBody) = await _send(
         client,
         port,

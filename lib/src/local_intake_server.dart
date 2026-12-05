@@ -3814,9 +3814,11 @@ class LocalIntakeServer {
                 final stored = verdict.entry!;
                 await _reply(
                   response,
-                  status: stored.outcome!.ok
-                      ? HttpStatus.ok
-                      : HttpStatus.internalServerError,
+                  status:
+                      stored.wireStatus ??
+                      (stored.outcome!.ok
+                          ? HttpStatus.ok
+                          : HttpStatus.internalServerError),
                   json: _dedupBodyJson(stored.outcome!, stored.verbose),
                   bodyFullyRead: true,
                 );
@@ -3915,6 +3917,7 @@ class LocalIntakeServer {
                   settledOutcome,
                   verboseErrors,
                   _dedupBodyUtf8Length(settledOutcome, verboseErrors),
+                  wireStatus: _outcomeStatusFor(settledOutcome),
                 ),
                 onError: (Object _) => _commandDedup.settleFailure(
                   dedupTicketKey,
@@ -3982,17 +3985,16 @@ class LocalIntakeServer {
           }
           // حالة الرفض المعلّمة من المعالج (خيار): داخل 400..499 تصل
           // السلك بدل الـ500 الافتراضي، وخارجها تُتجاهل بتحذير مكبوح —
-          // والمطفأ يجعل العلامة كلها خاملة فيبقى 500 كما كان حرفاً
-          var outcomeStatus = result.ok
-              ? HttpStatus.ok
-              : HttpStatus.internalServerError;
-          final markedRefusal = config.acceptHandlerRefusal
-              ? result.refusalStatus
-              : null;
-          if (!result.ok && markedRefusal != null) {
-            if (markedRefusal >= 400 && markedRefusal <= 499) {
-              outcomeStatus = markedRefusal;
-            } else {
+          // والمطفأ يجعل العلامة كلها خاملة فيبقى 500 كما كان حرفاً.
+          // الحساب بدالة واحدة يستعملها ختم السجل كذلك — الإعادة تعيد
+          // الحالة نفسها التي ردّها السلك أول مرة
+          var outcomeStatus = _outcomeStatusFor(result);
+          if (!result.ok) {
+            final markedRefusal = config.acceptHandlerRefusal
+                ? result.refusalStatus
+                : null;
+            if (markedRefusal != null &&
+                (markedRefusal < 400 || markedRefusal > 499)) {
               final line = _refusalStatusWarnThrottle.admit(
                 'handler refusal status $markedRefusal is outside '
                 '400..499 — ignored, the failure answers 500',
@@ -5856,6 +5858,7 @@ class LocalIntakeServer {
             settledOutcome,
             verboseErrors,
             _dedupBodyUtf8Length(settledOutcome, verboseErrors),
+            wireStatus: _outcomeStatusFor(settledOutcome),
           ),
           onError: (Object _) => _commandDedup.settleFailure(
             dedupTicketKey,
@@ -6470,6 +6473,20 @@ class LocalIntakeServer {
     }
   }
 
+  // الحالة السلكية لنتيجة معالج: النجاح 200، والفشل بالعلامة المقبولة
+  // داخل 400..499 وحدها، وسواهما 500 — دالة واحدة للمسار ولختم السجل
+  // كي تكون الإعادة بالحالة نفسها التي ردّها السلك أول مرة
+  int _outcomeStatusFor(CommandOutcome result) {
+    if (result.ok) return HttpStatus.ok;
+    final markedRefusal = config.acceptHandlerRefusal
+        ? result.refusalStatus
+        : null;
+    if (markedRefusal != null && markedRefusal >= 400 && markedRefusal <= 499) {
+      return markedRefusal;
+    }
+    return HttpStatus.internalServerError;
+  }
+
   Map<String, Object> _dedupBodyJson(CommandOutcome result, bool verbose) {
     // عقد الإعادة الموحد: النتيجة النهائية كما يقرؤها العقد لا إطارات
     // التقدم ولا شكل الرفض المعلَّم — نص المضيف بقاعدة القص البايتية
@@ -6522,6 +6539,11 @@ class _ServerDedupEntry {
   CommandOutcome? outcome;
   bool verbose = false;
   bool bodyOverCap = false;
+
+  /// The wire status the first reply carried (the handler's marked
+  /// refusal inside 400..499, or 500) - the replay answers with the
+  /// same status; null means the standing 200/500 pair.
+  int? wireStatus;
 }
 
 /// The verdict of one ledger consultation.
@@ -6577,7 +6599,12 @@ class _ServerCommandDedup {
   void _sweep(DateTime now) {
     final expired = <String>[];
     _entries.forEach((key, entry) {
-      if (now.isAfter(entry.createdAt.add(ttl))) expired.add(key);
+      // العمر للمنتهي حصراً: الجاري مثبت لا ينقضي بالعمر أبداً — معالج
+      // أطول من العمر (قانوني بلا ميزانية) يبقى مدخله حياً فلا يدخل
+      // التكرار نسخة ثانية متزامنة، وينقضي مدخله أول كنس بعد ختمه
+      if (now.isAfter(entry.createdAt.add(ttl)) && !entry.running) {
+        expired.add(key);
+      }
     });
     for (final key in expired) {
       final entry = _entries.remove(key);
@@ -6648,22 +6675,33 @@ class _ServerCommandDedup {
       return _ServerDedupVerdict(_DedupVerdictKind.replay, entry: existing);
     }
     final sourceCount = _perSourceCounts[dedupSource] ?? 0;
+    // الطرد لا الرفض، بفرعين متتاليين لا حصريين: امتلاء الحصة يطرد
+    // أقدم منتهٍ من مصدره وحده؛ فإن لم يوجد (حصته كلها جارية) جرّب
+    // السقف الكلي — أقدم منتهٍ في السجل كله يُطرد قبل رفض أمر حي.
+    // ولا 503 إلا بعد فشل الفرعين معاً: بلا منتهٍ يُطرد في الحصة ولا
+    // في السجل كله
+    var madeRoom = false;
     if (sourceCount >= perSourceCap) {
       // حصة المصدر ممتلئة: أقدم منتهٍ من مصدره وحده يُطرد — والجاري
-      // مثبّت لا يُطرد أبداً؛ بلا منتهٍ في الحصة فالرد ال503 حرفاً
+      // مثبّت لا يُطرد أبداً
       final victim = _oldestSettledKey(source: dedupSource);
-      if (victim == null) {
-        return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
+      if (victim != null) {
+        _evict(victim);
+        madeRoom = true;
       }
-      _evict(victim);
-    } else if (_entries.length >= totalCap) {
-      // السقف الكلي ممتلئ والحصة غيره: أقدم منتهٍ في السجل كله يُطرد —
-      // الثمن المعلن: طرد منتهي مصادر أخرى قبل رفض أمر حي
+    }
+    if (!madeRoom && _entries.length >= totalCap) {
+      // السقف الكلي ممتلئ (بمنتهيات لغيره أو بجارٍ كله): أقدم منتهٍ في
+      // السجل كله يُطرد — الثمن المعلن: طرد منتهي مصادر أخرى قبل رفض
+      // أمر حي
       final victim = _oldestSettledKey();
-      if (victim == null) {
-        return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
+      if (victim != null) {
+        _evict(victim);
+        madeRoom = true;
       }
-      _evict(victim);
+    }
+    if (!madeRoom) {
+      return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
     }
     _entries[key] = _ServerDedupEntry(now, dedupSource, fingerprint);
     _perSourceCounts[dedupSource] = sourceCount + 1;
@@ -6678,29 +6716,42 @@ class _ServerCommandDedup {
     String? key,
     CommandOutcome outcome,
     bool verbose,
-    int storedBodyUtf8Length,
-  ) {
+    int storedBodyUtf8Length, {
+    int? wireStatus,
+  }) {
+    if (key == null) return;
     final entry = _entries[key];
     if (entry == null || !entry.running) return;
     entry
       ..running = false
       ..outcome = outcome
       ..verbose = verbose
-      ..bodyOverCap = storedBodyUtf8Length > storedReplyCapBytes;
+      ..bodyOverCap = storedBodyUtf8Length > storedReplyCapBytes
+      ..wireStatus = wireStatus;
   }
 
-  /// Settles an entry whose handler threw - the failure verdict replays
-  /// as the honest outcome of a possibly-executed command.
+  /// Settles an entry whose handler threw - the stored verdict mirrors
+  /// the standing internal reply the wire answered the first time, so
+  /// the replay reads the same failure letter for letter.
   void settleFailure(String? key, {bool verbose = false}) {
     settleOutcome(
       key,
       const CommandOutcome(
         ok: false,
-        errorCode: 'command_failed',
-        errorMessage: 'The command failed; see the host log',
+        errorCode: 'internal',
+        errorMessage: 'Internal server error',
       ),
       verbose,
-      0,
+      utf8
+          .encode(
+            jsonEncode(<String, Object>{
+              'ok': false,
+              'error': 'internal',
+              'message': 'Internal server error',
+            }),
+          )
+          .length,
+      wireStatus: HttpStatus.internalServerError,
     );
   }
 }

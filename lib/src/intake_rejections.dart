@@ -98,8 +98,8 @@ const Map<String, IntakeRejectSpec> intakeRejectionRegistry =
       'method_not_allowed': IntakeRejectSpec(405),
       'request_timeout': IntakeRejectSpec(408),
       'ws_idle_timeout': IntakeRejectSpec(408),
-      // 409 - the server-side dedup ledger's replay discipline (readable
-      // replies with a correlation id, never fast-path cuts)
+      // 409 — انضباط سجل منع التكرار الخادمي: ردود مقروءة بمعرف ارتباط
+      // لا قطع فوري
       'correlation_id_reused': IntakeRejectSpec(409),
       'duplicate_in_flight': IntakeRejectSpec(409),
       'duplicate_settled': IntakeRejectSpec(409),
