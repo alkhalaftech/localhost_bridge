@@ -11,7 +11,10 @@ import 'dart:io';
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
 
-const _t64 = 'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
+// التوكن المشترك واحد على مستوى الملف: الخادم يعدّ به ورسالة الاعتماد
+// تحمله — عدم التطابق كان يرفض الاعتماد ويغلق القناة قبل أي أمر
+// (نمط التوأم ws_channel_test.dart)
+final _token = generateBridgeToken();
 const _portal = 'https://portal.example';
 
 // سبب تخطي شهود القناة على SDK لا تعرف dart:io سقف نقلها: القناة
@@ -40,7 +43,7 @@ LocalIntakeServer _wsServer(_Harness h) {
         allowed: [_portal],
         listedPerOriginPerMinute: 0,
       ),
-      token: generateBridgeToken(),
+      token: _token,
     );
   return LocalIntakeServer(
     telemetry: SilentTelemetry(),
@@ -50,9 +53,14 @@ LocalIntakeServer _wsServer(_Harness h) {
   );
 }
 
-Future<WebSocket> _tokenChannel(int port) async {
-  final ws = await WebSocket.connect('ws://127.0.0.1:$port/ws');
-  ws.add(jsonEncode(<String, Object?>{'token': _t64}));
+// قناة معتمدة بالتوكن المشترك: الأصل بترويسة الاتصال والمهلة تحرس
+// التعليق — بنمط openChannel في التوأم حرفاً
+Future<WebSocket> _tokenChannel(int port, {String origin = _portal}) async {
+  final ws = await WebSocket.connect(
+    'ws://127.0.0.1:$port/ws',
+    headers: {'Origin': origin},
+  ).timeout(const Duration(seconds: 5));
+  ws.add(jsonEncode(<String, Object?>{'token': _token}));
   return ws;
 }
 
