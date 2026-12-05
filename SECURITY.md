@@ -58,11 +58,13 @@ the Host-authority check, the origin policy, and the token layer.
   fetch-mode checks alone.
 - **Silent sends are write-side only** — even when a shape check is
   skipped, a non-CORS send cannot read the reply.
-- **Token guessing** — a 32-byte length floor and a character-diversity
-  floor (fewer than 8 distinct characters) for a configured token
-  (`update()` throws on either; the bounds measure length and repetition,
-  not entropy — `generateBridgeToken` is the recommended source of a
-  token, and its output always passes both floors), constant-time padded
+- **Token guessing** — one accepted shape for a configured token:
+  `update()` admits only what `generateBridgeToken` produces (exactly
+  64 lowercase hex characters, `^[0-9a-f]{64}$`) above a
+  character-diversity floor (fewer than 8 distinct characters throws;
+  the shape and the floor measure form and repetition, not entropy —
+  `generateBridgeToken` is the source of a token, and its output
+  always passes), constant-time padded
   comparison, and a per-origin wrong-guess budget (5 wrong token attempts
   / 60 s → further **wrong** tokens answer `429 token_locked`, whose
   `Retry-After` states the real remaining window and one muted security
@@ -102,6 +104,59 @@ the Host-authority check, the origin policy, and the token layer.
   Consent-question rejections and the 429s that carry a wait duration are
   readable on purpose, and with a consent callback configured, any HTTPS
   origin not yet declined can read `origin_pending`.
+- **Pairing without the host's yes** — a correct code alone issues
+  nothing: the host is asked once per pairing session on its own screen
+  (`PairingRequest` carries the origin exactly as it arrived and
+  `decideBy`, the moment the prompt window must close), the window
+  closes at `decideBy`, and an answer completing after it is ignored -
+  no token and no trace; a denial, a question past its one-minute
+  window, or a callback that throws all answer `403 pair_denied`. A
+  machine-approved pairing is the host's decision and the host's
+  responsibility - the callback should show the origin and ask the
+  human ("if you did not start pairing from this site just now,
+  refuse").
+- **A pairing proof reused, stale, or pointed at another body** — the
+  signature's final canonical line is the SHA-256 of the exact request
+  body bytes, and an HTTP proof verifies only after the body has been
+  read: a proof proves one body and nothing else, a failed verification
+  answers `token_required` and leaves no trace (no replay stamp, no
+  quota seat, no security line), and a reused or stale proof answers
+  `403 pair_signature_replay`. Every command on a channel admitted by a
+  pairing proof is signed individually - the envelope
+  `{"pairing", "correlationId", "body"}`, the correlation id mandatory
+  because the proof signs it - and passes the full admission-and-settle
+  step per message, counting into its origin's seat share and rate
+  budget exactly like an HTTP command; a quota refusal is one rejection
+  frame and the channel stays open. The token-authenticated channel
+  keeps its raw message wire.
+- **A hostile page probing the pairing door** — `POST /pair` and its
+  preflight echo `Access-Control-Allow-Origin` for an origin
+  `pairingQualified` admits alone; an unqualified origin gets no echo,
+  so the browser blocks reading whatever the door answered and the door
+  is no longer a probe or a fingerprint for pages the policy never
+  vouched for. The wrong-code budget is per origin: five wrong codes
+  from one origin answer that origin alone `429 pair_budget_exceeded`
+  (the honest `Retry-After` carries the session's remaining life) and
+  never stop another origin; the session dies outright at its
+  fifty-wrong-attempt total, so rotation across origins cannot grind a
+  live session down silently.
+- **A permissive parent around the unix socket** — the bridge does not
+  bind into a directory it was handed: it creates a private
+  subdirectory inside the named parent (`Directory.createTemp`),
+  tightens it to mode 0700 with the system `/bin/chmod` and verifies
+  the actual mode before anything binds, and binds the socket there at
+  mode 0600 under the same verified guard. The parent is judged once,
+  before any port is tried: it must be an existing directory; one
+  writable by group or other is refused unless it carries the sticky
+  bit (S_ISVTX, mode bit 0o1000) - `/tmp` (mode 1777) is accepted by
+  design; a missing parent or a regular file is refused. The created
+  directory is removed at `stop` and `pause` and on a failed bind. One
+  honest limit stays stated: `dart:io` exposes no
+  owner identity, so on a host running as **root** the mode bits are
+  the sole guarantee, and on a system without `/bin/chmod` at its fixed
+  path the listener refuses to arm at all - the whole start fails
+  closed, and the failure message names `/bin/chmod` so the missing
+  requirement is never a mystery.
 
 ### What the bridge does NOT protect against
 
@@ -163,9 +218,10 @@ These are stated plainly so no host builds on a false assumption:
   and keep a human review path.
 - **Rogue browser extensions** with broad host permissions — they operate
   inside the page's authority and bypass CORS entirely.
-- **Multi-user hosts (RDP/terminal servers).** Loopback is shared between
-  sessions; only the token layer (or an ACL'd transport such as a named
-  pipe / restricted unix socket, not provided here) distinguishes callers.
+- **Multi-user hosts (RDP/terminal servers).** Loopback TCP is shared
+  between sessions; only the token layer (or the optional unix-socket
+  transport, whose bridge-created 0700 private directory keeps the
+  socket unreachable from other sessions) distinguishes callers.
 - **Port scanning / service fingerprinting.** Rejections are uniform and
   quiet, but the port's existence cannot be hidden from local software.
   The readable exceptions — consent-question rejections and the 429s that
@@ -197,40 +253,6 @@ These are stated plainly so no host builds on a false assumption:
   name (e.g. a `tasklist` prefix match) is forgeable by any process that
   picks the same name. Identity needs a full path plus a digital
   signature check — a host responsibility, not a bridge one.
-- **An unverified owner on the unix-socket boundary.** The
-  parent-directory check reads the directory's permission mode and
-  cannot know its owner — `dart:io` exposes no owner identity. For a
-  normal user the OS already constrains who owns what; the gap matters
-  only when the host runs as **root**, where every path is traversable
-  and the mode bits are the sole fact being checked. And on a system
-  without `/bin/chmod` at its fixed path the listener refuses to arm at
-  all — the whole start fails closed, and the failure message names
-  `/bin/chmod` so the missing requirement is never a mystery.
-- **The pairing signature covers the request line, not the body.** The
-  HMAC canonical string binds the pairing id, the stamp, the method,
-  the path, and the correlation id — the request body is not part of
-  the proof. Two different bodies sent with the same method, path, and
-  correlation id carry the same proof; the replay cache keys the full
-  proof, so an identical proof is refused as a replay, but a different
-  body under the same signature facts is accepted as a new request.
-  What a body may ask stays host-side: validate the payload language in
-  the handler.
-- **The pairing-code budget is shared across all live sessions.** One
-  wrong code attempt counts against every armed session at once — that
-  is what makes a guess hostile, since the guesser cannot know which
-  session it targets. The readable consequence: on a path that echoes
-  preflights to arbitrary https origins (allow-all, discovery), any web
-  page can send five wrong codes and exhaust the budget of the code
-  currently displayed on the screen, so the legitimate user reads `429
-  pair_budget_exceeded` until that session expires (its 120-second
-  life). Pairing is a mobile-host control, not a defense against a
-  hostile page the origin policy already admits.
-- **`POST /pair` answers a CORS echo for any origin.** The pairing door
-  is deliberately readable — the code is the gate, not the origin — so
-  the reply echoes `Access-Control-Allow-Origin` whatever origin asks.
-  Any web page can therefore probe the door and learn whether pairing
-  is armed on this port: a small fingerprint, and one more reason a
-  host disarms pairing when no page needs it.
 - **Channel commands always carry a generated correlation id.** A
   WebSocket cannot carry `X-Correlation-Id` headers, so the bridge
   generates a fresh id for every command delivered over the channel.
@@ -453,12 +475,16 @@ on the roadmap. The names are the tests' real names.
 | Malformed `Origin` shapes (userinfo, path, query, control characters) | Shape gate answers `400 origin_malformed` before any map, log, consent question, or echo | `a userinfo origin answers 400 origin_malformed with the handler, the consent callback, the rejection counter, and its log untouched` · `path, query, space, and control-character origins each answer 400 origin_malformed and no consent question fires` · `the consent callback receives the normalized origin: lowercase scheme and host, port kept` (`origin_malformed_test`) |
 | Oversized `Origin` header | 1,024-character cap, `400 origin_too_long` first | `an Origin one char over the cap answers 400 origin_too_long with the handler and the consent callback never invoked` (`origin_cap_test`) · `the length gate precedes the shape gate: an Origin both oversized and malformed answers origin_too_long` (`origin_malformed_test`) · `the length gate precedes the single-header gate: a duplicated oversized Origin answers origin_too_long, not duplicate_header` (`origin_cap_test`) · `a 64 KiB slash-padded Origin is answered inside the usual test response timeout, then the next normal request is served` (`wire_contract_test`) |
 | Oversized token header | 1,024-byte cap, `400 token_too_long`, no miss window left behind | `a 1,025-byte token answers 400 token_too_long with the handler, the rejection counter, its log, and CORS untouched` · `five oversized tokens leave no miss window behind: the correct token right after them is served, not locked` · `the Origin gates settle first: an oversized token with a malformed Origin answers origin_malformed` (`token_length_cap_test`) |
-| Timing side channel on the token comparison | Constant-time padded comparison over `max(256, secret length)` | `comparison semantics hold for generated lengths: correct passes, and wrong at the first byte, the last byte, past the secret, and below the secret all fail` (`token_length_cap_test`) · `lengths 32/255/256/257: correct accepted, wrong rejected at each` (`priority_contract_test`) |
+| Timing side channel on the token comparison | Constant-time padded comparison over `max(256, secret length)` | `comparison semantics hold for a generator-shaped secret: correct passes, and wrong at the first byte, the last byte, and in length all fail` (`token_length_cap_test`) · `the configured generator token: correct accepted, wrong rejected at the first byte, past the pad, and short of the secret` (`priority_contract_test`) |
 | Token brute force and budget edges | 5 wrong-token attempts / 60 s → further wrong tokens answer `429 token_locked` with the honest remaining window; the correct token is always accepted | `Retry-After says the real lockout window, not a generic constant` (`wire_contract_test`) · `window edges on the injected clock: the sixth miss locks, 60001ms unlocks` · `no-origin and web-origin misses keep two independent windows` · `unlisted origin with correct token: accepted whatever the guessing history, another passes` (`priority_contract_test`) · `after any number of wrong tokens from any sender, the correct token is accepted in the next request` (`token_guess_budget_test`) |
-| Pairing-code guessing (a hostile page probing the displayed code) | Six-digit one-time code, 120 s life, 5 wrong attempts per pairing session → `429 pair_budget_exceeded` with the session's honest remainder; the budget is per session, never per origin | `code guessing is budget-bound: five wrong attempts per pairing session, then 429 with the honest remaining session wait` (`pairing_test`) · `a wrong code on the wire answers 403 pair_code_invalid - readable, counted, and the honest budget follows` (`pairing_route_test`) · `pair_budget_exceeded` and `pair_code_expired` and `pair_code_invalid` walk scenarios (`intake_rejection_registry_test`) |
+| Pairing-code guessing (a hostile page probing the displayed code) | Six-digit one-time code, 120 s life, 5 wrong attempts per origin → that origin alone reads `429 pair_budget_exceeded` with the honest remainder, other origins keep their budget; the session dies at its fifty-wrong-attempt total | `code guessing is budget-bound: five wrong attempts per origin, then 429 for that origin with the honest remaining session wait` (`pairing_test`) · `five wrong codes from one origin do not stop another origin` · `the fifty-first wrong code from different origins finds the session dead` · `the correct code from an origin other than the bound one is a wrong attempt on that origin and leaves the question untouched` (`pairing_confirm_test`) · `a wrong code on the wire answers 403 pair_code_invalid - readable, counted, and the honest budget follows` (`pairing_route_test`) · `pair_budget_exceeded` and `pair_code_expired` and `pair_code_invalid` walk scenarios (`intake_rejection_registry_test`) |
+| Pairing confirmed by nobody (a correct code minting a token while the host is away) | The host is asked once per pairing session with `PairingRequest` (the origin exactly as it arrived, and `decideBy`); a synchronous answer decides in the call, a future parks the attempt as `202 {"ok":true,"pending":true}`; an answer completing past `decideBy` is ignored, an unanswered window reads `pair_denied`, and a throwing callback is a denial - a machine-approved pairing is the host's decision and responsibility | `a correct code without approval issues no token: the answer is 202 pending and onPaired never fires` · `sixty seconds without an answer is a denial on the injected clock` · `an answer that completes after the deadline issues no token: the resend reads pair_denied` · `the same answer inside the deadline issues the token` · `decideBy is the question time plus sixty seconds on the injected clock` · `a second correct code while a question is pending asks the host once, never twice` · `an approval callback that throws is a denial` · `a denial kills the session: no token is issued and the same code reads pair_denied` · `202 pending, then the token after approval, and pair_denied after a denial` (`pairing_confirm_test`) |
+| A captured proof pointed at a different body (the body swapped under valid signature facts) | The canonical string's final line is the SHA-256 of the exact body bytes; HTTP proofs verify after the body is read; a failed verification leaves no trace - no replay stamp, no quota seat; the paired channel signs every command over its own bytes in the `{"pairing", "correlationId", "body"}` envelope, each message passing its own admission-and-settle step | `the same proof with a body differing by one byte is refused` · `the original body is accepted` · `a body-bound proof verifies on the mounted door` · `a body-bound proof verifies on the host feed` · `a forged body signature leaves no trace: no replay stamp and no quota seat` · `a channel command signed over other bytes is refused and the channel stays open` · `a captured channel command replayed is refused pair_signature_replay` · `a channel command without a proof is refused token_required and the channel stays open` (`pairing_body_binding_test`) |
+| A page probing the pairing door's answers (CORS read of the verdict) | The door echoes `Access-Control-Allow-Origin` for an origin `pairingQualified` admits alone; an unqualified origin reads no echo on `POST /pair` or on its preflight, so the browser blocks the verdict | `POST /pair from an unqualified origin carries no Access-Control-Allow-Origin` · `OPTIONS /pair from an unqualified origin carries no Access-Control-Allow-Origin` · `POST /pair from a qualified origin echoes its origin` · `OPTIONS /pair from a qualified origin echoes its origin` (`pair_cors_test`) |
+| A permissive parent directory around the unix socket | The bridge creates its own private 0700 subdirectory inside the named parent (verified by reading the actual mode), binds `bridge.sock` at 0600 inside it, and refuses a group/other-writable parent unless it carries the sticky bit (S_ISVTX); the created directory is removed at `stop`, `pause`, and a failed bind | `the socket directory is 0700 after start` · `nothing remains after stop` · `a 0777 parent without the sticky bit is refused` · `a 1777 parent is accepted` · `a 0700 parent is accepted` · `a missing parent or a regular file is refused` · `unixSocketPath reads the live socket path while listening and null after stop` (`unix_socket_dir_test`) |
 | Stolen pairing credential replayed (a captured signature resent) | One-minute stamp-skew window plus a capped replay cache (4,096 entries, 120 s, oldest evicted) keyed on the full proof → the same proof never proves twice: `403 pair_signature_replay`; outside the skew refuses the same way, so a cache flood opens no replay window - and two different commands signed within the same millisecond never collide | `a replayed signature is refused pair_signature_replay: the same proof never proves twice` · `two different proofs stamped at the same millisecond both pass…` · `a stale signature (outside the skew window) is refused as a replay…` · `the replay cache is capped at 4,096 entries: a stamp flood never opens a replay window` (`pairing_signature_test`) · the browser reads the refusal: `the paired page pairs with the displayed code…` (`browser_lab_test`) |
 | Forged origin under the origin+token requirement (a local program presenting a listed origin) | `OriginPolicy.requireOriginWithToken` makes the token a requirement on the qualified origin; a paired origin cannot be transplanted (the signature binds the origin) and an unqualified origin never learns whether its token was valid | `requireOriginWithToken: a qualified origin without the token is refused token_required` · `requireOriginWithToken: the correct token from another origin is refused by the origin rejection alone - no token oracle for unqualified origins` (`origin_token_policy_test`) · `a signature keyed by another origin token is refused by the origin rejection…` (`pairing_signature_test`) · the browser and the forged-origin wire send in `the paired page pairs with the displayed code…` (`browser_lab_test`) |
-| Guessable or short configured token | 32-byte floor at `update()`, saved short token inert at boot, empty token disables the layer | the `short token refusal: configuration error, inert at boot` group with `update() throws for a token below 32 bytes instead of warning` · `the short-token error names the length, never the token itself` (`intake_protection_test`) · `empty configured token: the header layer is fully disabled` (`priority_contract_test`) |
+| Guessable or short configured token | The generator shape alone at `update()` (exactly 64 lowercase hex characters) above the standing character-diversity floor, saved tokens of any other shape keep loading with a rotation warning, empty token disables the layer | the `token refusal at set time: configuration error, inert at boot` group with `update() throws for a token outside the generator shape instead of warning` · `the shape error names the length, never the token itself` (`intake_protection_test`) · `update() throws for human-shaped tokens that passed the old bounds: 32, 43, and 64 characters` · `the shape error names generateBridgeToken, never the token itself` · `updateFromSaved loads a saved human-shaped token with a rotation warning and never throws` · `a saved generator-shaped token loads silently` (`token_shape_test`) · `empty configured token: the header layer is fully disabled` (`priority_contract_test`) |
 | JSON amplification (small body, huge parse) | Structural-element and depth count before decode, `413 payload_too_complex` | `a 1MiB body of empty JSON elements is rejected with 413 payload_too_complex before parsing` · `braces and commas inside JSON strings are not counted as elements` (`intake_limits_test`) · `json amplification: 16 concurrent 1MiB bodies of empty objects stay under a declared ceiling` (`resources_test`) · `a real nested 1MB body over the live wire leaves the server alive` (`wire_contract_test`) · `deep nesting under the element cap is refused before decode` (`intake_health_test`) |
 | Body flood / memory growth | Byte cap with early refusal, bounded buffers | `300 consecutive 413 rejections: RSS stays stable` (`hardened_open_test`) · `body resources: 15 chunked rejections over the cap plus 15 accepts at the cap — RSS never escapes` (`resources_test`) |
 | Seat starvation by early rejections | Every pre-body rejection replies and cuts, draining in a background that holds no seat | `sixteen early-rejected connections with an unfinished body cannot starve the next legitimate request` · `every attacker connection is closed after the request timeout with margin, and the next request is served` (`early_reject_cut_test`) · `above the concurrent request cap: 503 comes immediately without waiting` (`intake_limits_test`) |
@@ -493,7 +519,9 @@ on the roadmap. The names are the tests' real names.
   with it off no IPv6 listener exists and those spellings are refused.
 - The package stays dependency-free. The one process it ever spawns is
   the system `/bin/chmod` at its full path, run only when the optional
-  unix-socket listener is armed (Linux and macOS) and only on that
-  socket's own path, to enforce the file's owner-only permissions;
+  unix-socket listener is armed (Linux and macOS) and only on the two
+  paths it guards - the private directory the bridge creates inside
+  the named parent, and the socket file inside it - to enforce their
+  owner-only permissions;
   payload semantics (including command allowlists) are the host's
   responsibility, demonstrated in `example/main.dart`.
