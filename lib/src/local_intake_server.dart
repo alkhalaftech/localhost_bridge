@@ -3792,19 +3792,14 @@ class LocalIntakeServer {
           // السجل الخادمي (الخيار مسلح والطلب حامل معرف من العميل):
           // الفحص بعد القبول الكامل وجسم محسوم — الفحص قبل الفرعين فيقرأ
           // التكرارُ الجاريَ والمنتهيَ على المسارين سواء، والإعادة النص
-          // المخزن لا تنفيذ ثانٍ
+          // المخزن لا تنفيذ ثانٍ. المفتاح (المصدر المشتق، المعرف) وحده:
+          // تكرارُ المعرف يُصنَّف بحالة مدخله لا بمطابقة أمره — بايتات
+          // الطلب لا تُربط بالمعرف ولا تُقارن عند الإعادة
           String? dedupTicketKey;
           if (config.commandDedup && clientProvidedCid) {
-            final fingerprint = hexEncode(
-              sha256(<int>[
-                ...utf8.encode(request.uri.path),
-                ...outcome.rawBytes!,
-              ]),
-            );
             final verdict = _commandDedup.enter(
               command.dedupSource,
               correlationId,
-              fingerprint,
             );
             switch (verdict.kind) {
               case _DedupVerdictKind.entered:
@@ -5067,21 +5062,12 @@ class LocalIntakeServer {
       cancellation: cancelSignal,
     );
     // دخول سجل منع التكرار: حاضرُ العقد وحده — بمصدر القناة (بصمة
-    // التوكن المشتقة من سجل الاعتماد) وبصمة الرسالة (المسار والنص) —
-    // والغائب المولَّد لا مدخل له إطلاقاً
+    // التوكن المشتقة من سجل الاعتماد) — والغائب المولَّد لا مدخل له
+    // إطلاقاً. المعرف بمفتاحه وحده: تكرارُه يُصنَّف بحالة مدخله لا
+    // بمطابقة رسالته — بايتات الرسالة لا تُربط بالمعرف ولا تُقارن
     String? dedupTicketKey;
     if (config.commandDedup && clientCid != null) {
-      final fingerprint = hexEncode(
-        sha256(<int>[
-          ...utf8.encode(config.wsPath ?? '/'),
-          ...utf8.encode(body),
-        ]),
-      );
-      final verdict = _commandDedup.enter(
-        command.dedupSource,
-        correlationId,
-        fingerprint,
-      );
+      final verdict = _commandDedup.enter(command.dedupSource, correlationId);
       switch (verdict.kind) {
         case _DedupVerdictKind.entered:
           dedupTicketKey = verdict.ticketKey;
@@ -6632,14 +6618,13 @@ class LocalIntakeServer {
 /// once settled; a reply body over the storage bound stores the
 /// verdict alone and its retry reads `duplicate_settled`.
 class _ServerDedupEntry {
-  _ServerDedupEntry(this.createdAt, this.source, this.fingerprint);
+  _ServerDedupEntry(this.createdAt, this.source);
 
   final DateTime createdAt;
 
   /// The derived dedup source this entry keyed under - stored where it
   /// was born, never re-parsed out of the composite key.
   final String source;
-  final String fingerprint;
   bool running = true;
   CommandOutcome? outcome;
   bool verbose = false;
@@ -6752,31 +6737,24 @@ class _ServerCommandDedup {
     if (entry != null) _dropSourceCount(entry.source, key);
   }
 
-  /// Consults the ledger for this (dedup source, correlation id) pair
-  /// under the [fingerprint] of the exact request. A new pair is entered
-  /// and carries its ticket key back; a same-pair retry replays the
+  /// Consults the ledger for this (dedup source, correlation id) pair.
+  /// A new pair is entered and carries its ticket key back; a same-pair
+  /// retry is classified by its entry's state alone - it replays the
   /// stored verdict, reads `duplicate_in_flight` while the first is
   /// running, or reads `duplicate_settled` when the stored reply was
-  /// over the storage bound; a same id over a different fingerprint
-  /// refuses without touching the entry. Entry is bounded by eviction,
-  /// never assumed: with room under both bounds a fresh id is entered
-  /// outright, and `ledger_full` answers only when a bound needed room
-  /// and neither eviction pass - this source's own oldest settled
-  /// entry, then the ledger-wide oldest settled entry - found anything
-  /// to evict.
-  _ServerDedupVerdict enter(
-    String dedupSource,
-    String correlationId,
-    String fingerprint,
-  ) {
+  /// over the storage bound. The id is not bound to the command's
+  /// bytes: the same id over a different command replays like any
+  /// retry. Entry is bounded by eviction, never assumed: with room
+  /// under both bounds a fresh id is entered outright, and
+  /// `ledger_full` answers only when a bound needed room and neither
+  /// eviction pass - this source's own oldest settled entry, then the
+  /// ledger-wide oldest settled entry - found anything to evict.
+  _ServerDedupVerdict enter(String dedupSource, String correlationId) {
     final now = _now();
     _sweep(now);
     final key = _key(dedupSource, correlationId);
     final existing = _entries[key];
     if (existing != null) {
-      if (existing.fingerprint != fingerprint) {
-        return const _ServerDedupVerdict(_DedupVerdictKind.correlationReused);
-      }
       if (existing.running) {
         return const _ServerDedupVerdict(_DedupVerdictKind.duplicateInFlight);
       }
@@ -6818,7 +6796,7 @@ class _ServerCommandDedup {
         return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
       }
     }
-    _entries[key] = _ServerDedupEntry(now, dedupSource, fingerprint);
+    _entries[key] = _ServerDedupEntry(now, dedupSource);
     _perSourceCounts[dedupSource] = sourceCount + 1;
     return _ServerDedupVerdict(_DedupVerdictKind.entered, ticketKey: key);
   }

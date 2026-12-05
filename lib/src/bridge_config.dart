@@ -344,11 +344,10 @@ class BridgeConfig {
   /// a request whose client sent a contract-valid `X-Correlation-Id` and
   /// was accepted whole is entered after its admission settled (and after
   /// a paired request's body proved itself), keyed by the command's
-  /// derived dedup identity and that id. A retry with the same id and the
-  /// same request fingerprint (SHA-256 over the path and the exact body
-  /// bytes) reads the stored reply and executes nothing; the same id over
-  /// a different fingerprint refuses `409 correlation_id_reused` without
-  /// touching the entry; a retry racing a still-running command reads
+  /// derived dedup identity and that id. A retry with the same id reads
+  /// the stored reply and executes nothing - the id is not bound to the
+  /// command's bytes, so the same id over a different command replays
+  /// like any retry; a retry racing a still-running command reads
   /// `409 duplicate_in_flight`; a reply whose stored form is over the
   /// 4 KiB storage bound settles as a verdict alone and its retry reads
   /// `409 duplicate_settled` - the command never runs twice either way.
