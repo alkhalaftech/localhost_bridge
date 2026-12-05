@@ -1,0 +1,2 @@
+test/server_dedup_test.dart | the same correlation id with a body differing by one byte reads 409 correlation_id_reused and the stored entry stays
+test/intake_rejection_registry_test.dart | walks the whole rejection registry on the live wire: registered status, the literal code in the body, and the registered close flavor
