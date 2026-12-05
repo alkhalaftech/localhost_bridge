@@ -17,24 +17,33 @@ const _portal = 'https://portal.example';
 const _evil = 'https://evil.example';
 
 /// The witness harness: an execution counter, a capture list, and a
-/// queue of pre-armed gates that pin handlers mid-flight until the
-/// witness completes them by hand.
+/// queue of pre-armed gates that pin handlers mid-flight; the witness
+/// completes every armed gate by hand, whether a handler has already
+/// taken it out of the queue or not.
 class _Harness {
   int executed = 0;
   final executedCids = <String>[];
   final captured = <TrustedCommand>[];
   final gates = <Completer<CommandOutcome>>[];
 
+  // كل بوابة سُلّحت تُحفظ هنا مع قائمة الطابور: النداء يسحب بوابته من
+  // الطابور فيغيب عنه، والإكمال الجامع يمشي على هذا الحامل كي يبلغ
+  // المسحوب قبل أن يكمله أحد
+  final _armedGates = <Completer<CommandOutcome>>[];
+
   void armGates(int count) {
     for (var i = 0; i < count; i++) {
-      gates.add(Completer<CommandOutcome>());
+      final gate = Completer<CommandOutcome>();
+      gates.add(gate);
+      _armedGates.add(gate);
     }
   }
 
   void completeAllGates() {
-    for (final gate in gates) {
+    for (final gate in _armedGates) {
       if (!gate.isCompleted) gate.complete(const CommandOutcome(ok: true));
     }
+    _armedGates.clear();
     gates.clear();
   }
 
@@ -89,11 +98,14 @@ LocalIntakeServer _server(
     onCommand: (cmd) async {
       h.captured.add(cmd);
       h._pumpCaptureWatchers();
+      // العدّ قبل فرع البوابات: النداء المعلّق على بوابة بلغ المعالج
+      // فعلاً فهو تنفيذ واقع يُحصى كغيره — وإلا نقص العدّاد بمقدار
+      // المعلّق وأخفق ما تتوقعه شهودُ التثبيت من تعدّاده
+      h.executed++;
+      h.executedCids.add(cmd.correlationId);
       if (h.gates.isNotEmpty) {
         return h.gates.removeAt(0).future;
       }
-      h.executed++;
-      h.executedCids.add(cmd.correlationId);
       return customReply?.call(h.executed, cmd) ??
           CommandOutcome(ok: true, data: {'cid': cmd.correlationId});
     },

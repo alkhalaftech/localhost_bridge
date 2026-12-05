@@ -6675,11 +6675,14 @@ class _ServerDedupVerdict {
 /// The server-side dedup ledger — bounded by eviction, never by refusal
 /// of live work. Keyed by (derived dedup source, client correlation id);
 /// entries are entered only for requests that carried a contract-valid
-/// client id and were accepted whole. Running entries are pinned: a full
-/// per-source share (256) evicts that source's oldest settled entry, a
-/// full global cap (4,096) evicts the ledger-wide oldest settled entry,
-/// and `ledger_full` answers only when every entry in the share is
-/// still running. Entries live ten minutes on a monotonic clock - the
+/// client id and were accepted whole. A fresh id is entered outright
+/// while both bounds have room; running entries are pinned, and when a
+/// bound needs room the eviction passes run in order - the per-source
+/// share (256) evicts its own oldest settled entry, then the global cap
+/// (4,096) evicts the ledger-wide oldest settled entry - so
+/// `ledger_full` answers only when room was needed and no settled entry
+/// exists anywhere in the ledger to evict. Entries live ten minutes on a
+/// monotonic clock - the
 /// lifetime is a fixed fact here, independent of the handler budget.
 /// The stored reply is the final verdict alone: a streamed command
 /// stores its outcome, never its progress frames, and a reply body over
@@ -6755,9 +6758,12 @@ class _ServerCommandDedup {
   /// stored verdict, reads `duplicate_in_flight` while the first is
   /// running, or reads `duplicate_settled` when the stored reply was
   /// over the storage bound; a same id over a different fingerprint
-  /// refuses without touching the entry; a full share of running
-  /// entries refuses `ledger_full` after the eviction rules found
-  /// nothing to evict.
+  /// refuses without touching the entry. Entry is bounded by eviction,
+  /// never assumed: with room under both bounds a fresh id is entered
+  /// outright, and `ledger_full` answers only when a bound needed room
+  /// and neither eviction pass - this source's own oldest settled
+  /// entry, then the ledger-wide oldest settled entry - found anything
+  /// to evict.
   _ServerDedupVerdict enter(
     String dedupSource,
     String correlationId,
@@ -6780,33 +6786,37 @@ class _ServerCommandDedup {
       return _ServerDedupVerdict(_DedupVerdictKind.replay, entry: existing);
     }
     final sourceCount = _perSourceCounts[dedupSource] ?? 0;
-    // الطرد لا الرفض، بفرعين متتاليين لا حصريين: امتلاء الحصة يطرد
-    // أقدم منتهٍ من مصدره وحده؛ فإن لم يوجد (حصته كلها جارية) جرّب
-    // السقف الكلي — أقدم منتهٍ في السجل كله يُطرد قبل رفض أمر حي.
-    // ولا 503 إلا بعد فشل الفرعين معاً: بلا منتهٍ يُطرد في الحصة ولا
-    // في السجل كله
-    var madeRoom = false;
-    if (sourceCount >= perSourceCap) {
-      // حصة المصدر ممتلئة: أقدم منتهٍ من مصدره وحده يُطرد — والجاري
-      // مثبّت لا يُطرد أبداً
-      final victim = _oldestSettledKey(source: dedupSource);
-      if (victim != null) {
-        _evict(victim);
-        madeRoom = true;
-      }
-    }
-    if (!madeRoom && _entries.length >= totalCap) {
-      // السقف الكلي ممتلئ (بمنتهيات لغيره أو بجارٍ كله): أقدم منتهٍ في
-      // السجل كله يُطرد — الثمن المعلن: طرد منتهي مصادر أخرى قبل رفض
-      // أمر حي
-      final victim = _oldestSettledKey();
-      if (victim != null) {
-        _evict(victim);
-        madeRoom = true;
-      }
-    }
+    // الحاجة إلى مكان هي بوابة الطرد كلها: الحصة دون حصتها والسجل دون
+    // سقفه مكانٌ موجود يُدرج فيه مباشرة بلا أي طرد ولا فحص. مع الحاجة
+    // فقط يُتتبع فرعا الطرد بالترتيب: حصة المصدر تطرد أقدم منتهٍ من
+    // مصدره وحده؛ فإن عجزت (حصته كلها جارية) جرّب السقف الكلي — أقدم
+    // منتهٍ في السجل كله يُطرد قبل رفض أمر حي. ولا 503 إلا بعد عجز
+    // الفرعين معاً: لا منتهٍ يُطرد في الحصة ولا في السجل كله —
+    // والجاري مثبّت لا يُطرد في أي فرع
+    var madeRoom = sourceCount < perSourceCap && _entries.length < totalCap;
     if (!madeRoom) {
-      return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
+      if (sourceCount >= perSourceCap) {
+        // حصة المصدر ممتلئة: أقدم منتهٍ من مصدره وحده يُطرد — والجاري
+        // مثبّت لا يُطرد أبداً
+        final victim = _oldestSettledKey(source: dedupSource);
+        if (victim != null) {
+          _evict(victim);
+          madeRoom = true;
+        }
+      }
+      if (!madeRoom) {
+        // عجزت حصة المصدر عن التفريغ (أو لم يكن امتلاؤها هو الحاكم):
+        // أقدم منتهٍ في السجل كله يُطرد — الثمن المعلن: طرد منتهي
+        // مصادر أخرى قبل رفض أمر حي
+        final victim = _oldestSettledKey();
+        if (victim != null) {
+          _evict(victim);
+          madeRoom = true;
+        }
+      }
+      if (!madeRoom) {
+        return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
+      }
     }
     _entries[key] = _ServerDedupEntry(now, dedupSource, fingerprint);
     _perSourceCounts[dedupSource] = sourceCount + 1;
