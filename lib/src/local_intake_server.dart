@@ -2059,11 +2059,24 @@ class LocalIntakeServer {
     // اكتمال الترويسات) تُغلق بعد المهلة بدل حجزها إلى الأبد؛
     // جسم طلب نشط تحرسه مهلة طور الجسم [effectiveBodyTimeout] أعلى —
     // وعلى كل مستمع
-    // مربوط: النقل الثلاثة كلها تخدم نفس المعالج ونفس الحواجز
-    for (final listener in [_server!, ?_serverV6, ?_serverUnix]) {
+    // مربوط: النقل الثلاثة كلها تخدم نفس المعالج ونفس الحواجز. باب
+    // المقبس يمرَّر اسم مقبسه مع التسليم — الاسم من الباب المربوط لا من
+    // الطلب، فلا قيمة سلكية تتظاهر به أبداً
+    final doors = <(HttpServer, String?)>[
+      (_server!, null),
+      if (_serverV6 != null) (_serverV6!, null),
+      if (_serverUnix != null) (_serverUnix!, _unixSocketPath?.split('/').last),
+    ];
+    for (final (listener, doorSocketName) in doors) {
       listener.idleTimeout = config.idleTimeout;
       listener.listen(
-        _handle,
+        // باب المقبس يخصّص التسليم باسم مقبسه: اسمُ المقبس fact من الباب
+        // لا من السلك، فيحمله سجل الإدخال ليعرف مصدرُ منع التكرار ما
+        // وثق به — لا مصدر مشترك لمن لا أصل له
+        doorSocketName == null
+            ? _handle
+            : (HttpRequest request) =>
+                  _handle(request, doorSocketName: doorSocketName),
         onError: (Object error) => _tel.error(
           'intake server error',
           error: error,
@@ -2903,6 +2916,7 @@ class LocalIntakeServer {
     HttpRequest request, {
     Set<String>? authorities,
     bool mounted = false,
+    String? doorSocketName,
   }) async {
     final response = request.response;
     _corsHeaders(response);
@@ -3073,6 +3087,7 @@ class LocalIntakeServer {
         originTrust: earlyOrigin == null
             ? OriginTrustLevel.none
             : OriginTrustLevel.browserHeader,
+        socketName: doorSocketName,
       );
       // الترويسات أحادية الدلالة: تعدد قيمها طلب ملغوب صريح
       // 400 وقطع، بدل استثناء valueغير الملتقط الذي يعلق المقبس بلا

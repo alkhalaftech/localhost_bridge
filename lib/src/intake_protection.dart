@@ -482,6 +482,26 @@ class IntakeAdmission {
         !decision.settled;
   }
 
+  /// The pairing id of the pairing proof this record accepts - set when
+  /// the proof verified, in place or deferred to the body bytes. Null
+  /// when no pairing proof rode the request, and null on the const
+  /// [unrecorded] placeholder: a record with no admission behind it has
+  /// no pairing fact to name.
+  String? get pairingId => _decision?.pairingId;
+
+  /// The first 16 lowercase-hex characters of the SHA-256 over the raw
+  /// bridge token, computed at admission when the token comparison
+  /// matched - the token's holder set is identifiable while the token
+  /// itself never lands on the record or leaves the protection layer.
+  /// Null when no token was compared or it did not match.
+  String? get tokenFingerprint => _decision?.tokenFingerprint;
+
+  /// The name of the unix-domain socket the serving door declared for
+  /// this request at admission - null on every other door, and null on
+  /// the const [unrecorded] placeholder. The name is the door's own
+  /// fact, never a wire value.
+  String? get socketName => _decision?.socketName;
+
   /// Verifies the deferred proof's signature against [bodyBytes] - the
   /// request body exactly as it arrived, before any decoding. Returns
   /// true when the signature over the canonical text (whose final line is
@@ -550,6 +570,9 @@ class _AdmissionDecision {
     this.tokenAttempt = false,
     this.tokenCompared = false,
     this.tokenMatched = false,
+    this.tokenFingerprint,
+    this.pairingId,
+    this.socketName,
     this.tokenMissStamped = false,
     this.tokenBudgetSpent = false,
     this.quotaLimit = 0,
@@ -601,6 +624,23 @@ class _AdmissionDecision {
 
   /// Whether the comparison matched - a match clears the miss window.
   final bool tokenMatched;
+
+  /// The first 16 lowercase-hex characters of the SHA-256 over the raw
+  /// bridge token, computed at projection when the comparison matched -
+  /// the holder set of the token is identifiable while the token itself
+  /// never lands on the record. Null when no token was compared or it
+  /// did not match.
+  final String? tokenFingerprint;
+
+  /// The pairing id of the proof this record accepts - set when the
+  /// proof verified, in place or deferred to the body. Null when no
+  /// pairing proof rode the request or none verified.
+  final String? pairingId;
+
+  /// The name of the unix-domain socket the serving door declared for
+  /// this request at admission - null on every other door. The name
+  /// comes from the door, never from the wire.
+  final String? socketName;
 
   /// Whether the wrong-token miss lands a stamp on settle - under the
   /// budget every miss counts; above it nothing stamps, so the window
@@ -2507,6 +2547,12 @@ class IntakeProtection {
   /// origin value with the [OriginTrustLevel.none] grade throws
   /// [ArgumentError] - an origin no one vouches for is never slipped in
   /// wearing a trust grade it does not hold.
+  ///
+  /// [socketName] names the unix-domain socket the serving door received
+  /// this request over, so the record's dedup identity names the trusted
+  /// local door instead of a headerless sender's shared fallback. It is
+  /// the door's own name, never a wire value; null (or empty) on every
+  /// other door and the record carries no socket fact.
   Future<IntakeAdmission> admit({
     String? origin,
     String? bridgeToken,
@@ -2520,7 +2566,12 @@ class IntakeProtection {
     bool demandCredential = false,
     bool deferCredential = false,
     OriginTrustLevel originTrust = OriginTrustLevel.browserHeader,
+    String? socketName,
   }) async {
+    // اسم المقبس من الباب لا من السلك: الفارغ أو الغائب بابٌ آخر حرفاً
+    final effectiveSocketName = (socketName == null || socketName.isEmpty)
+        ? null
+        : socketName;
     if (origin != null && originTrust == OriginTrustLevel.none) {
       throw ArgumentError.value(
         origin,
@@ -2547,6 +2598,7 @@ class IntakeProtection {
       demandCredential: demandCredential,
       deferCredential: deferCredential,
       originTrust: effectiveTrust,
+      socketName: effectiveSocketName,
     );
     return IntakeAdmission._live(
       recordedRejection: decision.rejection,
@@ -2579,6 +2631,7 @@ class IntakeProtection {
     bool demandCredential = false,
     bool deferCredential = false,
     OriginTrustLevel originTrust = OriginTrustLevel.browserHeader,
+    String? socketName,
   }) {
     final now = _now;
     final key = origin == null ? '' : normalize(origin);
@@ -2614,6 +2667,13 @@ class IntakeProtection {
     var tokenAttempt = false;
     var tokenCompared = false;
     var tokenMatched = false;
+    // بصمة التوكن لا التوكن: أول 16 محرفاً سداسياً من SHA-256 للتوكن
+    // الخام عند مطابقته — الخام لا يغادر طبقة الحماية أبداً فما يحمله
+    // السجل يفرّق حاملي التوكن بلا أن يحمل سرّهم
+    String? tokenFingerprint;
+    // معرّف الاقتران للإثبات المتحقق (في مكانه أو مُرجأ) — هوية المصدر
+    // المقترن على كل المسارات لا على المُرجأ وحده
+    String? pairingId;
     // ميزانية التخمين منفقة لهذا الطلب؟ تُحسب داخل طبقة التوكن وتُقرأ
     // عند بناء القرار (طابع الإخفاق وسطر الميزانية لا يُطلعان إلا بها)
     var budgetSpent = false;
@@ -2662,6 +2722,11 @@ class IntakeProtection {
       tokenAttempt = true;
       tokenCompared = true;
       tokenMatched = _fixedTimeEquals(bridgeToken, _token);
+      if (tokenMatched) {
+        tokenFingerprint = hexEncode(
+          sha256(utf8.encode(bridgeToken)),
+        ).substring(0, 16);
+      }
       final liveMisses = _liveTokenMisses(origin, now);
       budgetSpent = liveMisses.length >= _tokenGuessBudget;
       if (tokenMatched && !requireBoth) {
@@ -2712,6 +2777,7 @@ class IntakeProtection {
             if (proof.ok) {
               accepted = IntakeAdmissionPath.originWithPairedToken;
               pairReplayKey = proof.replayKey!;
+              pairingId = proof.record?.pairingId;
               // التوقيع المُرجأ: القبول مشروط ببايتات الجسم — السياق
               // يُحمل على القرار فلا تسوية قبله
               if (proof.pendingBody) pairPrecheck = proof;
@@ -2786,6 +2852,7 @@ class IntakeProtection {
         if (proof.ok) {
           accepted = IntakeAdmissionPath.originWithPairedToken;
           pairReplayKey = proof.replayKey!;
+          pairingId = proof.record?.pairingId;
           // التوقيع المُرجأ: القبول مشروط ببايتات الجسم — السياق
           // يُحمل على القرار فلا تسوية قبله
           if (proof.pendingBody) pairPrecheck = proof;
@@ -2867,6 +2934,9 @@ class IntakeProtection {
       tokenAttempt: tokenAttempt,
       tokenCompared: tokenCompared,
       tokenMatched: tokenMatched,
+      tokenFingerprint: tokenFingerprint,
+      pairingId: pairingId,
+      socketName: socketName,
       // طابع الإخفاق تحت الميزانية حصراً: فوقها لا طابع جديد فالنافذة
       // تنكسر بالانتظار المعلن لا بفيض يعيد تسليحها
       tokenMissStamped: tokenCompared && !tokenMatched && !budgetSpent,

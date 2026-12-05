@@ -119,6 +119,41 @@ class TrustedCommand {
   /// built outside the intake carries [IntakeAdmission.unrecorded].
   final IntakeAdmission admission;
 
+  /// The identity a replay ledger keys this command by, derived from
+  /// [admission] - so one sender's retry reads the stored reply instead
+  /// of executing a second time, and distinct senders never share an
+  /// entry. The record's accepted facts, strongest first:
+  ///
+  /// - a paired proof yields `pairing:<pairing id>`;
+  /// - the trusted unix door yields `unix:<socket name>`;
+  /// - a matched token yields `token:<first 16 hex characters of the
+  ///   token's SHA-256>` - a fingerprint only, never the token;
+  /// - an origin-admitted request yields `origin:<normalized origin>`.
+  ///
+  /// The raw [source] is deliberately not reused for server-built
+  /// commands: it is the sender-controlled `Origin` header verbatim, and
+  /// its `'unknown-origin'` fallback would lump every headerless sender
+  /// into one shared bucket - the derived facts above keep each sender
+  /// class keyed by what actually vouched for it. A command built outside
+  /// the intake carries the [IntakeAdmission.unrecorded] record, which
+  /// holds no facts to derive from, so this getter returns [source]
+  /// itself.
+  String get dedupSource {
+    // ترتيب القوة: هوية الاقتران أخص من الباب، والباب الموثوق (مقبس
+    // المالك) أخص من التوكن المشترك، والتوكن أخص من الأصل القابل
+    // للتزييف — والأصل المطبّع آخر الحقائق قبل العودة إلى source
+    if (identical(admission, IntakeAdmission.unrecorded)) return source;
+    final pairing = admission.pairingId;
+    if (pairing != null) return 'pairing:$pairing';
+    final socket = admission.socketName;
+    if (socket != null) return 'unix:$socket';
+    final fingerprint = admission.tokenFingerprint;
+    if (fingerprint != null) return 'token:$fingerprint';
+    final origin = admission.normalizedOrigin;
+    if (origin != null) return 'origin:$origin';
+    return source;
+  }
+
   /// The cooperative cancellation signal for this command: the intake
   /// passes a live per-command signal and fires it at the handler-budget
   /// expiry and at stop; a command built outside the intake carries the
