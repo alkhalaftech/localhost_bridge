@@ -1,0 +1,119 @@
+# Performance comparison harness: the working head against the v0.1.3
+# release tag, both measured through one byte-identical AOT host compiled
+# from each checkout by tool/perf/build_aot.sh, driven in ABBA rounds by
+# tool/perf/measure.dart and reduced by tool/perf/analyze.dart.
+#
+# This workflow runs on manual dispatch and on pushes to perf-run/**
+# branches, and on no other push and no pull request - the branch
+# filter keeps the harness off ordinary pushes and pull requests, so
+# nothing here joins the ordinary branch-protection picture. Its
+# verdict on
+# the numbers is nil - every ratio prints as a notice annotation and the
+# raw tables upload as an artifact, and the run fails only on instrument
+# trouble (a missing tag, a host that never binds, a client that exits
+# nonzero or sees a non-200 answer). Both the job and every step carry
+# their own time limits. The file never names any repository.
+name: perf
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'perf-run/**'
+
+# One run per ref: a new dispatch cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          # Full history so the release tag is present for its own build.
+          fetch-depth: 0
+
+      - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+        timeout-minutes: 5
+        with:
+          sdk: stable
+
+      - name: resolve packages
+        timeout-minutes: 5
+        run: dart pub get
+
+      - name: pin the two measured revisions
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse --short HEAD)"
+          tag_sha="$(git rev-parse --short 'v0.1.3^{commit}')"
+          if [ "$tag_sha" != "6f04c8b" ]; then
+            echo "::error::the v0.1.3 tag no longer resolves to 6f04c8b (got $tag_sha)."
+            exit 1
+          fi
+          echo "measuring head $head_sha against tag $tag_sha"
+          echo "HOST_HEAD=perf-build/server-$head_sha.exe" >> "$GITHUB_ENV"
+          echo "HOST_TAG=perf-build/server-$tag_sha.exe" >> "$GITHUB_ENV"
+
+      - name: build the AOT host from v0.1.3
+        timeout-minutes: 12
+        run: bash tool/perf/build_aot.sh v0.1.3
+
+      - name: build the AOT host from the head
+        timeout-minutes: 12
+        run: bash tool/perf/build_aot.sh "$GITHUB_SHA"
+
+      - name: build the AOT client
+        timeout-minutes: 8
+        run: dart compile exe tool/perf/client.dart -o perf-build/client.exe
+
+      # Calibration, not comparison: the head against itself. The ratios
+      # this prints should sit at 1 - anything far from it measures the
+      # runner's own noise floor, not the library.
+      #
+      # The release tag receives the token in X-Portal-Token; the working
+      # head receives it in X-Bridge-Token and rejects the old header
+      # name, so each side sends the header its own library reads.
+      - name: A/A calibration - the head against itself
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          dart run tool/perf/measure.dart \
+            --client-exe perf-build/client.exe \
+            --a-exe "$HOST_HEAD" --a-header X-Bridge-Token --a-label head-a \
+            --b-exe "$HOST_HEAD" --b-header X-Bridge-Token --b-label head-b \
+            --rounds 24 --warmup 300 --requests 3000 \
+            --kinds hdr512,hdr16k \
+            --out-dir perf-raw/calibration-head-vs-head
+          dart run tool/perf/analyze.dart perf-raw/calibration-head-vs-head
+
+      - name: A/B - the head against v0.1.3
+        timeout-minutes: 18
+        run: |
+          set -euo pipefail
+          dart run tool/perf/measure.dart \
+            --client-exe perf-build/client.exe \
+            --a-exe "$HOST_TAG" --a-header X-Portal-Token --a-label v0.1.3 \
+            --b-exe "$HOST_HEAD" --b-header X-Bridge-Token --b-label head \
+            --rounds 24 --warmup 300 --requests 3000 \
+            --kinds hdr512,hdr16k \
+            --out-dir perf-raw/head-vs-v0.1.3
+          dart run tool/perf/analyze.dart perf-raw/head-vs-v0.1.3
+
+      - name: upload the raw tables
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-raw-tables
+          path: perf-raw
+          if-no-files-found: error
+          retention-days: 30

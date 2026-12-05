@@ -136,7 +136,7 @@ String _request(
   final h = StringBuffer()
     ..write('$method / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n');
   if (origin != null) h.write('Origin: $origin\r\n');
-  if (token != null) h.write('X-Portal-Token: $token\r\n');
+  if (token != null) h.write('X-Bridge-Token: $token\r\n');
   if (method == 'POST') {
     h.write('Content-Type: application/json\r\n');
     h.write('Content-Length: ${_goodBody.length}\r\n\r\n$_goodBody');
@@ -279,18 +279,34 @@ void main() {
         missStatuses.add(r['status'] as int);
       }
       expect(missStatuses, everyElement(403));
-      final locked = await _exchange(
+      // الإخفاق السادس الخاطئ فوق الميزانية: يُرد — الإخفاقات عند السقف
+      // نفسه تبقى إخفاقات تحسب، والبوابة تحرس ما هو أطول منها فقط
+      final wrongSixth = await _exchange(
         p,
-        _request(p, token: _t64, origin: 'https://boundary.example'),
+        _request(p, token: 'x' * 1024, origin: 'https://boundary.example'),
       );
       expect(
-        locked['status'],
+        wrongSixth['status'],
         429,
         reason:
             'five misses at exactly the cap formed the lockout - the '
             'gate guards only what is longer than the cap',
       );
-      expect(bodyJson(locked.cast<String, Object>())['error'], 'token_locked');
+      expect(
+        bodyJson(wrongSixth.cast<String, Object>())['error'],
+        'token_locked',
+      );
+      // والتوكن الصحيح فوق الميزانية المنفقة نفسها: يُقارن ويُقبَل —
+      // النافذة إشارة عن الخاطئ لا رافض للصحيح
+      final correct = await _exchange(
+        p,
+        _request(p, token: _t64, origin: 'https://boundary.example'),
+      );
+      expect(
+        correct['status'],
+        200,
+        reason: 'the correct token is accepted whatever the failure history',
+      );
     },
   );
 
@@ -372,80 +388,127 @@ void main() {
   );
 
   test(
-    'comparison semantics hold for generated lengths: correct passes, and wrong at the first byte, the last byte, past the secret, and below the secret all fail',
+    'comparison semantics hold for a generator-shaped secret: correct passes, and wrong at the first byte, the last byte, and in length all fail',
     () async {
-      // أطوال مولدة فوق وحود الحشوة: السر تحت الحشوة وعندها وفوقها —
-      // المقارنة تمتد على السر وحده والفرق في الطول يُطوى في المُراكِم
+      // السر المضبوط شكله واحد الآن (64 محرفاً hex): شهود المقارنة تُدار
+      // من المُرسَل — الفرق عند أول بايت وآخره وفوق البادئة الصحيحة كلها
+      // تُمسك، والحشوة تمتد على الحد الأدنى والأطوال المرسلة فوقه والفرق
+      // في الطول يُطوى في المُراكِم
       final rec = _TokRec();
-      for (final len in [32, 256, 300]) {
-        final secret = List.generate(len, (i) => '${i % 10}').join();
-        final p = IntakeProtection(telemetry: rec)
-          ..update(policy: const OriginPolicy(), token: secret);
-        expect(
-          await p.check(origin: null, portalToken: secret),
-          isNull,
-          reason: 'the correct secret of $len bytes passes the comparison',
-        );
-        final wrongFirst =
-            '${secret[0] == '9' ? '0' : '9'}${secret.substring(1)}';
-        expect(
-          await p.check(origin: null, portalToken: wrongFirst),
-          isNotNull,
-          reason: 'a difference at the first byte of $len bytes is caught',
-        );
-        final last = secret.substring(len - 1);
-        final wrongLast =
-            '${secret.substring(0, len - 1)}${last == 'z' ? 'y' : 'z'}';
-        expect(
-          await p.check(origin: null, portalToken: wrongLast),
-          isNotNull,
-          reason: 'a difference at the last byte of $len bytes is caught',
-        );
-        expect(
-          await p.check(origin: null, portalToken: '$secret-tail'),
-          isNotNull,
-          reason:
-              'a longer token with a correct prefix is caught by the '
-              'length term and its extra bytes',
-        );
-        expect(
-          await p.check(
-            origin: null,
-            portalToken: secret.substring(0, len - 1),
-          ),
-          isNotNull,
-          reason:
-              'a shorter token with a correct prefix is caught by the '
-              'length term',
-        );
-        expect(
-          await p.check(origin: null, portalToken: wrongLast),
-          isNotNull,
-          reason:
-              'an equal-length token differing at the tail is compared '
-              'in full',
-        );
-      }
-      // سر متعدد البايتات: الحساب على بايتات UTF-8 لا المحارف
-      final arabic = 'س' * 20; // 20 محرفاً × 2 بايت = 40 بايتاً
+      final secret = _t64;
       final p = IntakeProtection(telemetry: rec)
-        ..update(policy: const OriginPolicy(), token: arabic);
+        ..update(policy: const OriginPolicy(), token: secret);
       expect(
-        await p.check(origin: null, portalToken: arabic),
+        await p.check(origin: null, bridgeToken: secret),
         isNull,
-        reason: 'the multi-byte secret matches byte for byte',
+        reason: 'the correct 64-byte generator secret passes the comparison',
+      );
+      final wrongFirst =
+          '${secret[0] == '9' ? '0' : '9'}${secret.substring(1)}';
+      expect(
+        await p.check(origin: null, bridgeToken: wrongFirst),
+        isNotNull,
+        reason: 'a difference at the first byte is caught',
+      );
+      final last = secret.substring(secret.length - 1);
+      final wrongLast =
+          '${secret.substring(0, secret.length - 1)}${last == 'z' ? 'y' : 'z'}';
+      expect(
+        await p.check(origin: null, bridgeToken: wrongLast),
+        isNotNull,
+        reason: 'a difference at the last byte is caught',
       );
       expect(
-        await p.check(origin: null, portalToken: '$arabicس'),
+        await p.check(origin: null, bridgeToken: '$secret-tail'),
         isNotNull,
-        reason: 'one more character than the multi-byte secret is caught',
+        reason:
+            'a longer token with a correct prefix is caught by the '
+            'length term and its extra bytes',
+      );
+      expect(
+        await p.check(
+          origin: null,
+          bridgeToken: secret.substring(0, secret.length - 1),
+        ),
+        isNotNull,
+        reason:
+            'a shorter token with a correct prefix is caught by the '
+            'length term',
+      );
+      // أطوال مرسلة فوق وحود الحشوة: الفرق يُطوى في المُراكِم فلا مرور
+      // لبادئة صحيحة بأي طول فوقها — 64 بايت سراً تحت حشوة 256 والحشوة
+      // تمتد على طول المرسل حين يزيدها
+      for (final len in [256, 300, 1100]) {
+        final supplied = secret + 'q' * (len - secret.length);
+        expect(
+          await p.check(origin: null, bridgeToken: supplied),
+          isNotNull,
+          reason:
+              'a correct-prefix token of $len bytes is caught beyond the '
+              'secret',
+        );
+      }
+      // الحساب على بايتات UTF-8 لا المحارف: 40 محرفاً عربياً (80 بايتاً)
+      // مرسلاً يُقارن بايتاته كلها ولا يعبر مهما تساوى عدد محارفه مع
+      // أطوال أخرى
+      final arabic = 'سشصضطظعغفق' * 4; // 40 محرفاً × 2 بايت = 80 بايتاً
+      expect(
+        await p.check(origin: null, bridgeToken: arabic),
+        isNotNull,
+        reason: 'a multi-byte supplied token is caught by the bytes it adds',
       );
       // طول متطرف عبر المقارنة: البايتات فوق مدى الحلقة تسقط في
       // المُراكِم فلا مرور لطول متضخم مهما كان
       expect(
-        await p.check(origin: null, portalToken: 'a' * (1 << 20)),
+        await p.check(origin: null, bridgeToken: 'a' * (1 << 20)),
         isNotNull,
         reason: 'a megabyte token is refused by the comparison itself',
+      );
+    },
+  );
+
+  test(
+    'a configured token over the 1,024-byte header cap refuses by the shape check - the ceiling survives on the wire gate alone',
+    () {
+      // الشكل حلّ محل فحصي الطول والسقف وقت الإعداد: توكن مضبوط فوق سقف
+      // الترويسة يستحيل مطابقته أصلاً وهو بغير شكل المولد، فيُرمى
+      // ArgumentError برسالة الشكل التي تسمي الطول الفعلي والمولد — لا
+      // رسالة السقف — والرمي بلا أثر جانبي: ما كان مضبوطاً قبله باقٍ
+      // فعالاً. وبوابة token_too_long على السلك باقية كما هي لما يرسله
+      // العملاء
+      final alphabet = 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEF';
+      final overCap = List.generate(
+        1100,
+        (i) => alphabet[i % alphabet.length],
+      ).join();
+      final p = IntakeProtection()..update(token: _t64);
+      Object? caught;
+      try {
+        p.update(token: overCap);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught, isArgumentError);
+      expect(
+        '$caught',
+        contains('generateBridgeToken'),
+        reason: 'the error names the alternative the host should reach for',
+      );
+      expect(
+        '$caught',
+        contains('1100'),
+        reason: 'the error names the offending length',
+      );
+      expect(
+        '$caught',
+        isNot(contains('1024')),
+        reason: 'the set-time refusal is a shape refusal, not a cap refusal',
+      );
+      // والرمي بلا أثر جانبي: التوكن السابق السليم باقٍ يطابق
+      expect(
+        p.admit(origin: null, bridgeToken: _t64).then((a) => a.acceptedPath),
+        completion(IntakeAdmissionPath.token),
+        reason: 'the refused update leaves the previous token untouched',
       );
     },
   );
