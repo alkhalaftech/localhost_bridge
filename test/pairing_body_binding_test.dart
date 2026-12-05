@@ -15,6 +15,14 @@ import 'package:localhost_bridge/src/digest.dart'
 const _t64 = 'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
 const _origin = 'https://portal.example';
 
+// سبب تخطي شهود القناة على SDK لا تعرف dart:io سقف نقلها: القناة
+// ترفض التسلح عند البناء بلا سقف ذاكرة، فمشاهد القناة وحدها تتخطى
+// بمسمّى صادق وكل شهود الباب والتركيب والتلقيمة تجري كاملة
+final String? _channelSkip = LocalIntakeServer.wsTransportCeilingSupported
+    ? null
+    : 'the channel refuses to arm without a transport ceiling below '
+          'Dart 3.13 - the channel witnesses ride the channel';
+
 String _bodySha(String body) => hexEncode(sha256(utf8.encode(body)));
 
 // يُقترن أصلاً مؤهلاً ويعيد الثنائية الصادرة — الحصة المدرجة خيار
@@ -171,7 +179,11 @@ LocalIntakeServer _bridge(IntakeProtection pr) => LocalIntakeServer(
   telemetry: const SilentTelemetry(),
   protection: pr,
   onCommand: (_) async => const CommandOutcome(ok: true),
-  config: const BridgeConfig(wsPath: '/ws'),
+  // القناة لا تُسلَّح حيث سقف النقل غير متاح: التسلح يرفض عند البناء
+  // فالتجهيز بالافتراضي بلا مسار قناة يبقي شهود الباب حية على الأرضية
+  config: LocalIntakeServer.wsTransportCeilingSupported
+      ? const BridgeConfig(wsPath: '/ws')
+      : const BridgeConfig(),
 );
 
 void main() {
@@ -434,7 +446,7 @@ void main() {
       contains('"ok":true'),
       reason: 'the refusal was a frame rejection - the channel stayed open',
     );
-  });
+  }, skip: _channelSkip);
 
   test('a captured channel command replayed is refused '
       'pair_signature_replay', () async {
@@ -484,7 +496,7 @@ void main() {
     );
     final freshReply = await _nextReply(queue);
     expect(freshReply, contains('"ok":true'));
-  });
+  }, skip: _channelSkip);
 
   test('a channel command without a proof is refused token_required and '
       'the channel stays open', () async {
@@ -521,7 +533,7 @@ void main() {
     );
     final goodReply = await _nextReply(queue);
     expect(goodReply, contains('"ok":true'));
-  });
+  }, skip: _channelSkip);
 
   test('a deferred proof refuses settle until provesBody succeeds', () async {
     final (pr, token, pairingId) = await _paired();
@@ -621,7 +633,10 @@ void main() {
       protection: pr,
       nowMs: () => clockMs[0],
       onCommand: (_) async => const CommandOutcome(ok: true),
-      config: const BridgeConfig(wsPath: '/ws'),
+      // القناة لا تُسلَّح حيث سقف النقل غير متاح (الرفض عند البناء)
+      config: LocalIntakeServer.wsTransportCeilingSupported
+          ? const BridgeConfig(wsPath: '/ws')
+          : const BridgeConfig(),
     );
     final port = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
@@ -685,5 +700,5 @@ void main() {
           'the frame rejection left the channel alive - the drained '
           'window admits the next honest command on the same channel',
     );
-  });
+  }, skip: _channelSkip);
 }
