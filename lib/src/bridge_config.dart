@@ -34,7 +34,10 @@ class BridgeConfig {
     this.maxErrorMessageLength = 0,
     this.acceptBinaryBodies = false,
     this.allowStreamingReplies = false,
-    this.commandDedup = true,
+    // الافتراضي منقلب عمداً: من لا يضبط الخيار صراحةً يجري بلا سجل،
+    // كما في الإصدارات السابقة حرفاً — وآلية السجل نفسها كما بُنيت
+    // لا تُمس، ومن يضبطه صراحةً يقرأ سلوكه المبني كاملاً
+    this.commandDedup = false,
     this.wsPath,
     this.localPages,
     this.requestTimeout = const Duration(seconds: 30),
