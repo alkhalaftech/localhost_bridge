@@ -39,7 +39,11 @@ import 'package:localhost_bridge/localhost_bridge.dart';
 
 final server = LocalIntakeServer(
     onCommand: (cmd) async => const CommandOutcome(ok: true),
-    protection: BridgePresets.mobile(token: generateBridgeToken()));
+    protection: BridgePresets.mobile(
+        token: generateBridgeToken(),
+        // The host's confirmation, asked once per pairing session.
+        onPairingRequest: (request) =>
+            confirmOnScreen(request.origin, request.decideBy)));
 final port = await server.start(preferredPort: 9100);
 ```
 
@@ -170,18 +174,35 @@ token). That mode is where **pairing** lives: the host displays a
 six-digit one-time code (`startPairing`, 120-second life; shown on the
 host's own screen or terminal - a local page is readable by every
 program on the device, so it never carries the code), the page
-sends it with its origin to `POST /pair`, and receives a token bound to
-that origin for 24 hours - revocable and rotatable by the host
-(`revokePairedOrigin` / `rotatePairedOrigin`) and never sent raw again:
+sends it with its origin to `POST /pair`, and — because no page pairs
+without the host's yes — the bridge asks the host exactly once with a
+`PairingRequest`: the origin exactly as it arrived (punycode preserved,
+never decoded; the token binds to that exact string) and `decideBy`,
+the moment the prompt window must close. A machine-approved pairing is
+the host's decision and the host's responsibility — show the origin
+and ask the human ("if you did not start pairing from this site just
+now, refuse"), and close the prompt window at `request.decideBy` so no
+window outlives its question. While the question is open the page
+reads `202 {"ok":true,"pending":true}` and re-sends the same code
+until the answer is ready: the host approves and a re-send delivers a
+token bound to that origin for 24 hours - revocable and rotatable by
+the host (`revokePairedOrigin` / `rotatePairedOrigin`) - or the host
+refuses (or nobody answers inside the window) and the code reads `403
+pair_denied`. From then on the page never sends the token raw again:
 the page proves possession by signing every request (HMAC-SHA-256 over
-the pairing id, a wall-clock stamp, the method, the path, and the
-correlation id) in the `X-Bridge-Pairing` header. The page-side
-signature is plain WebCrypto:
+the pairing id, a wall-clock stamp, the method, the path, the
+correlation id, and the SHA-256 of the exact body bytes — the proof
+proves one body and nothing else) in the `X-Bridge-Pairing` header.
+The page-side signature is plain WebCrypto:
 
 ```javascript
-async function signProof(tokenHex, pairingId, method, path, correlationId) {
+async function signProof(tokenHex, pairingId, method, path, correlationId, body) {
   const stamp = Date.now(); // keep stamps unique: never sign twice in one ms
-  const canonical = `v1\n${pairingId}\n${stamp}\n${method}\n${path}\n${correlationId}`;
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(body));
+  const bodyHex = [...new Uint8Array(bodyDigest)]
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  const canonical = `v1\n${pairingId}\n${stamp}\n${method}\n${path}\n${correlationId}\n${bodyHex}`;
   const keyBytes = new Uint8Array(tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
   const key = await crypto.subtle.importKey(
       'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
@@ -196,14 +217,17 @@ async function signProof(tokenHex, pairingId, method, path, correlationId) {
 
 A reused or stale (outside one minute of the server's clock) signature
 reads `403 pair_signature_replay`; sign a fresh request and increment
-nothing - the stamp is the freshness. Five wrong codes absorb a pairing
-session's whole guess budget (`429 pair_budget_exceeded`): any page can
-spend the budget of the code currently displayed, so when the host reads
-that code the host calls `startPairing()` again to display a new one —
-the new session starts with its own full budget. With the requirement off (the
-default), today's behavior stands: the token stays an optional
-independent path, a browser page can send `X-Bridge-Token` wherever its
-preflight is echoed, and headerless local clients keep their token door.
+nothing - the stamp is the freshness. Five wrong codes from one origin
+absorb that origin's whole budget for the live session (`429
+pair_budget_exceeded`, the honest `Retry-After` carries the session's
+remaining life) and never stop another origin; the session dies
+outright at its fifty-wrong-attempt total, so when the host reads a
+burned code the host calls `startPairing()` again to display a new
+one — the new session starts with its own full budget. With the
+requirement off (the default), today's behavior stands: the token
+stays an optional independent path, a browser page can send
+`X-Bridge-Token` wherever its preflight is echoed, and headerless
+local clients keep their token door.
 
 A local token client needs no browser at all — one `curl` is the whole
 client. Configure the token once with
@@ -227,13 +251,14 @@ you can assert what you shipped:
 | `BridgePresets.closed()` | The closed shape: empty list, no allow-all, no discovery, pairing disarmed, no token | Nothing - every page and every token attempt reads `403 origin_not_listed` |
 | `BridgePresets.allowList(origins: [...])` | Your origins stored with the standing normalization and matched like every listed entry; everything else stays off | Listed origins alone |
 | `BridgePresets.tokenOnly(token: ...)` | The policy stays closed and the token is the one door; `requireOriginWithToken` stays off (the token crosses its own independent path) | A correct `X-Bridge-Token` from a headerless local client; everything else reads the origin rejection - a wrong token learns nothing about itself |
-| `BridgePresets.mobile(token: ..., origins: [...])` | `requireOriginWithToken: true` plus pairing armed (the paired-host shape) | An origin carrying its proof: the shared token, or a paired origin-bound signature; a qualified origin without proof reads `403 token_required`, and the token alone never admits |
+| `BridgePresets.mobile(token: ..., onPairingRequest: ..., origins: [...])` | `requireOriginWithToken: true` plus pairing armed under the host's confirmation callback (the paired-host shape) | An origin carrying its proof: the shared token, or a paired origin-bound signature; a qualified origin without proof reads `403 token_required`, and the token alone never admits |
 
 None of the four opens allow-all and none of them arms discovery - the
 widest thing a preset can produce is your own origin list. Token
-validation is the standing one: a token below the 32-byte floor, over
-the header cap, or too low in character diversity throws at build
-time, so a preset never arms a token the wire would refuse. `mobile`
+validation is the standing one: a token outside the generator shape
+(`generateBridgeToken`'s 64 lowercase hex characters) or too low in
+character diversity throws at build time, so a preset never arms a
+token the wire would refuse. `mobile`
 is the preset a mobile host starts from: it pairs the pages it serves,
 and pages the bridge itself serves qualify on their own while the
 local-pages option is armed; any external origins it lists go beside
@@ -292,7 +317,8 @@ program), the `Sec-Fetch-*` headers, and the payload.
   origin (the origin rejection answers it, never a token verdict). This
   origin+token requirement with **pairing** is the setup that admits a
   browser page while resisting other local programs: the page pairs once
-  with a displayed one-time code and holds a token bound to its origin,
+  with a displayed one-time code - every pairing passes the host's own
+  confirmation on its screen - and holds a token bound to its origin,
   expiring in 24 hours, revocable and rotatable by the host, and never
   sent raw - every request carries only its HMAC signature. With the
   requirement off (the default), a browser page can use the token path
@@ -444,8 +470,8 @@ Stable error codes:
 | 405 | `method_not_allowed` | Only `POST` (and `OPTIONS` preflight) are accepted - every `GET` included, except on the registered local-page paths while `BridgeConfig.localPages` is armed (those answer the page), and on the armed health page (`BridgeConfig.healthPath`, which answers `{"ok":true}` to an accepted origin). |
 | 403 | `origin_not_listed` / `origin_declined` / `origin_unknown` / `origin_blocked` / `origin_pending` | Origin policy rejection (not listed / consent declined / not confirmable / allow-all hardening / consent window open — retry after `Retry-After`). |
 | 403 | `token_required` | The origin qualified, but `OriginPolicy.requireOriginWithToken` is on and the request carried no valid token (the shared token, or a paired origin-bound signature) — the readable refusal a paired page retries from. |
-| 403 | `pair_code_invalid` / `pair_code_expired` | On `POST /pair` (pairing armed): an unknown or already-used one-time code / a code past its 120-second life. The reply always echoes CORS — the pairing door is readable by design (the code is the gate, not the origin). |
-| 403 | `pair_denied` | On `POST /pair` (pairing armed): the host's confirmation refused the pairing - a declined callback, a question past its one-minute window without an answer, or an answer that arrived after its window. No token is issued; the same code keeps reading this refusal until the session expires. |
+| 403 | `pair_code_invalid` / `pair_code_expired` | On `POST /pair` (pairing armed): an unknown or already-used one-time code / a code past its 120-second life. The reply echoes CORS only for an origin the pairing policy qualifies - an unqualified requester gets no echo, so the browser blocks the verdict (the code is the gate, and a vouched-for origin is what makes the door readable). |
+| 403 | `pair_denied` | On `POST /pair` (pairing armed): the host's confirmation refused the pairing - a declined callback, a callback that threw, a question past its one-minute window without an answer, or an answer that arrived after its window. No token is issued; the same code keeps reading this refusal until the session expires. |
 | 403 | `pair_signature_replay` | A pairing signature that was already used, or that lies outside the accepted one-minute clock-skew window — the same signature never proves twice (the replay key is the whole `id.stamp.sig`, so two different requests signed with the same stamp are both accepted). Sign a fresh request. |
 | 403 | `cross_site_blocked` | Fetch-mode hardening: `Sec-Fetch-Mode` not `cors`. |
 | 403 | `blocked_by_protection` | Host-authority rejection (DNS-rebinding defense). |
@@ -454,7 +480,7 @@ Stable error codes:
 | 415 | `unsupported_media_type` | POST body carries a `Content-Type` outside `BridgeConfig.allowedContentTypes` (default `application/json` and `text/plain`, which covers JSON clients and textual gateways; an absent header passes for raw-socket integrations). Hidden-HTML-form types (`application/x-www-form-urlencoded`, `multipart/form-data`) are refused. Checked after intake admission, so an untrusted origin still sees its origin rejection. Note: `text/plain` itself is a valid HTML form enctype, so it passes this gate — the browser-facing form defense is the fetch-mode hardening (`cross_site_blocked`), with `OriginPolicy.requireFetchMetadata` extending it to headerless requests. With `BridgeConfig.acceptBinaryBodies` on, `application/octet-stream` joins the admitted types: the raw bytes reach your handler as `TrustedCommand.binaryPayload` (`payloads` stays empty; the command name rides the `X-Command` header into `TrustedCommand.headers`) under the package's internal binary ceiling — a fixed 256 KiB constant, deliberately not an option; a binary body over it answers `413 payload_too_large` naming the binary cap, and a binary body without its `X-Command` name (blank name or empty body alike) answers `400 command_required`. |
 | 429 | `origin_rate_limited` / `token_locked` | Per-origin budget exhausted / too many **wrong** token attempts in the last 60 seconds from this origin — the wrong-guess budget is 5 attempts per window (originless attempts share one window). The budget is a signal about wrong guesses, never a refusal of the verified sender: the correct token is compared and accepted whatever the failure history, and a match clears the window. |
 | 429 | `origin_parent_rate_limited` | Discovery only (with `OriginPolicy.askFiresPerParentPerWindow` set): this parent domain's new-question budget is spent — the request is refused without opening a consent question; it fires nothing and spends nothing from the global budget, whose `origin_pending` never changes. The honest `Retry-After` carries the remainder of the parent's window. |
-| 429 | `pair_budget_exceeded` | On `POST /pair` (pairing armed): five wrong code attempts per pairing session have been absorbed — the honest `Retry-After` carries the remaining life of the displayed session. The budget is per session, never per origin. |
+| 429 | `pair_budget_exceeded` | On `POST /pair` (pairing armed): five wrong code attempts from one origin have been absorbed — that origin alone reads this refusal, and the honest `Retry-After` carries the remaining life of the displayed session; other origins keep their own budget, and the session itself dies at its fifty-wrong-attempt total. |
 | 503 | `server_busy` / `origin_seat_limit` / `protection_disposed` | Concurrency seats full (seats plus timed-out handlers still running are one live-work budget) / one origin holds its full seat share while the server still has room (see `BridgeConfig.maxSeatsPerOrigin`) / the protection object was disposed — create a new one. |
 | 504 | `handler_timeout` | Your handler exceeded `handlerTimeout`; the seat is freed and the late result ignored. **The command may still have run** — treat 504 as "outcome unknown", not "not executed": a blind retry can double-execute. Deduplicate on `X-Correlation-Id` before retrying — the page sends its own id and the bridge echoes it back unchanged on a retry; a server-generated id is not one you can settle on when a reply is lost. |
 | 500 | `internal` / your code / `command_failed` | Handler failure; `command_failed` is the fallback code when your handler fails without one (set `BridgeConfig.fallbackErrorCode` to keep an existing wire contract). A failed outcome carrying `CommandOutcome.refusalStatus` (400..499) answers with that client-error status instead, only while `BridgeConfig.acceptHandlerRefusal` is on — the default stays `500`, and a marker outside 400..499 is ignored. Host error *text* is echoed only to trusted origins; everyone gets the code; `BridgeConfig.maxErrorMessageLength` (0 = off) caps that text on the wire to at most that many UTF-8 bytes, cut at a whole-character boundary (a multi-byte character is dropped whole, never split) when set. |
@@ -535,14 +561,28 @@ browser cannot add headers to a handshake, so
 the credential - the token or a pairing signature - travels in the first
 message (a JSON object `{"token": "..."} ` or
 `{"pairing": "id.stamp.sig"}`, within the 10 second auth deadline; the
-pairing signature signs `WS`, the channel path, and a correlation id you
-choose). At credential acceptance the connection takes one concurrency
+pairing signature signs `WS`, the channel path, a correlation id you
+choose, and the SHA-256 of that message's own body bytes). At credential
+acceptance the connection takes one concurrency
 seat and its origin share - the same seat budget the HTTP commands hold -
 and keeps both for the channel's lifetime, so `maxConcurrentRequests`
 and `maxSeatsPerOrigin` bound the authenticated connections per origin
 exactly like live commands; a channel whose seat or share is gone by its
 acceptance closes with the same standing code. Every inbound message is
-a command under the same payload checks; every reply is an event shaped
+a command under the same payload checks - and on a channel admitted by
+a pairing proof every message is a signed envelope:
+`{"pairing": "id.stamp.sig", "correlationId": "...", "body": "..."}` -
+the command text exactly as the HTTP bodies carry it, the correlation id
+mandatory because the proof signs it, the proof signed over `WS`, the
+channel path, the correlation id, and the SHA-256 of the command bytes.
+Each envelope passes a full admission-and-settle step of its own, so a
+paired channel's commands count into their origin's seat share and rate
+budget exactly like HTTP commands; a refusal - the origin's quota
+included - is one rejection frame (`bad_request` for a malformed
+envelope or a correlation id outside the allowed shape, `token_required`
+for a missing or wrong proof, `pair_signature_replay` for a reused one)
+and the channel stays open for the next command; the token-authenticated
+channel keeps its raw messages. Every reply is an event shaped
 by the standing reply contract; a heartbeat keeps the path alive,
 silence past `idleTimeout` closes it, and messages over the internal
 256 KiB cap close it (`ws_message_too_large`).
@@ -683,17 +723,22 @@ bound. A host that cannot bind `::1` (IPv6 disabled) warns once and
 keeps serving on `127.0.0.1` alone.
 
 **The optional unix-socket listener** (Linux and macOS only) —
-`BridgeConfig.unixSocketPath: "/run/myapp/bridge.sock"` also serves HTTP
-on this filesystem path for local CLI clients. The socket file's
-owner-only permissions (mode 0600, enforced at bind by the system
-`/bin/chmod` at its full path and verified by reading the file's
-actual mode before anything is served) are the transport boundary, and
-the socket's parent directory must already be owner-only (mode 0700):
-the file is born with the process's permissions and tightens a moment
-later, so the socket is only ever created where no other user can
-traverse - a permissive parent fails the whole start naming the
-directory (judged once, before any port is tried), and a chmod or
-verification failure fails it, so no unguarded socket ever serves. Two
+`BridgeConfig.unixSocketDir: "/run/myapp"` also serves HTTP for local
+CLI clients: the bridge creates a private socket directory inside the
+named parent (`localhost_bridge-…`, via `Directory.createTemp`) and
+binds `bridge.sock` there. The socket file's owner-only permissions
+(mode 0600, enforced at bind by the system `/bin/chmod` at its full
+path and verified by reading the file's actual mode before anything
+is served) are the transport boundary, and the private directory
+around it is tightened to mode 0700 by the same tool and verified the
+same way (anything other than exactly 0700 fails the start), so the
+socket is only ever created where no other user can traverse. The
+named parent is judged once, before any port is tried, through
+`start()`'s returned future: it must be an existing directory; one
+writable by group or other is refused unless it carries the sticky
+bit (S_ISVTX, mode bit 0o1000) — `/tmp` (mode 1777) is accepted by
+design; a missing parent or a regular file is refused - the refusal
+names the directory and its reason. Two
 honest limits of that boundary: the
 parent check reads the directory's permission **mode** only - `dart:io`
 exposes no owner identity - so on a host running as root (where every
@@ -704,12 +749,13 @@ the tool. The request rides the same
 single admission step with no Origin (cross by the token alone; a CLI
 that sends no fetch metadata needs `OriginPolicy.requireFetchMetadata:
 false`, the standing headerless switch) behind the same Host gate (an
-HTTP/1.1 client sends `Host: localhost`). A path that is already
-occupied (any existing file, stale socket included) fails the start with
-`IntakeBindException` — the package never deletes a path it did not
-create — and the socket file the package itself created is removed at
-`stop` - and when its bind fails the owner-only guard - so a restart
-on the same path rebinds cleanly. The
+HTTP/1.1 client sends `Host: localhost`). The live socket path reads
+as `server.unixSocketPath` while a listener is bound (null before the
+first start and after `stop`/`pause`). At `stop` and `pause`, and
+when the bind fails, the socket file is removed and then the private
+directory the package itself created — a removal that cannot complete
+warns once, muted, and never breaks the stop — so a restart rebinds
+cleanly. The
 open-connection cap counts this listener too.
 
 **The TLS listener** — `BridgeConfig.securityContext` (a ready
@@ -749,7 +795,7 @@ new TLS connection is cut before arming with no reply, where the plain
 door answers `503`.
 The option is off by default: with `securityContext` left null every
 bind path stays letter identical and the port speaks plain HTTP.
-Setting it together with `unixSocketPath` throws `ArgumentError` at
+Setting it together with `unixSocketDir` throws `ArgumentError` at
 construction — dart:io has no secure unix-domain bind, and a listener
 silently staying plain under a TLS option would promise cover it does
 not deliver. The read-only counters (`server.counters`) carry the
@@ -1127,14 +1173,14 @@ use `127.0.0.1` — a `localhost` name can resolve to `::1` (IPv6), where
 nothing listens unless `BridgeConfig.listenIPv6Loopback` is armed, and
 another local program can listen on `::1` at the same port number while
 the bridge is running. The optional unix-socket listener
-(`BridgeConfig.unixSocketPath`) adds a filesystem transport for local
+(`BridgeConfig.unixSocketDir`) adds a filesystem transport for local
 CLI clients on Linux and macOS.
 
 ## Limits (by design)
 
 - Loopback only: `127.0.0.1` by default; the optional `::1` listener
   (`BridgeConfig.listenIPv6Loopback`) and the optional unix-socket
-  listener (`BridgeConfig.unixSocketPath`, Linux/macOS) join only when
+  listener (`BridgeConfig.unixSocketDir`, Linux/macOS) join only when
   armed — never a non-loopback or network-facing address.
 - The TLS transport bounds its own handshake window end to end: the
   first full TLS record is gated — a non-handshake first byte and an
