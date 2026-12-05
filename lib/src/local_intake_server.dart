@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'bridge_config.dart';
 import 'bridge_telemetry.dart';
+import 'command_dedup.dart';
 import 'digest.dart';
 import 'guarded_telemetry.dart';
 import 'intake_invariants.dart';
@@ -952,6 +953,10 @@ class LocalIntakeServer {
   late final Duration _closeGuardWindow = _discardWindow;
 
   int _activeRequests = 0;
+
+  // سجل الخادمي لمنع التكرار: عديم الاستعمال حين الخيار مطفأ (لا نداء
+  // عليه في المسار كله) — البناء رخيص والحدود بطرد لا بالنمو
+  final _ServerCommandDedup _commandDedup = _ServerCommandDedup();
 
   /// Live seats per sender bucket - the key is the normalized Origin
   /// (`IntakeAdmission.normalizedOrigin`) and `''` is the shared bucket of
@@ -3351,9 +3356,11 @@ class LocalIntakeServer {
     // المعرف القصة كاملة: سجلات الاستقبال ← الترحيل ← سجل المهام ←
     // تقرير النتيجة للخادم. الترويسة تُردّ للبوابة كي تملك هي أيضا
     // خيط القصة نفسه.
-    final correlationId = _sanitizeCorrelationId(
-      _firstHeader(request, 'X-Correlation-Id'),
-    );
+    final rawCid = _firstHeader(request, 'X-Correlation-Id');
+    // الشرف: ترويسة العميل المارّة عقد الشرف وحدها تدخل السجل — الغائب
+    // أو غير المارّ يولَّد له معرف كما اليوم ولا مدخل له إطلاقاً
+    final clientProvidedCid = rawCid != null && _cidAllowed.hasMatch(rawCid);
+    final correlationId = _sanitizeCorrelationId(rawCid);
     response.headers.set('X-Correlation-Id', correlationId);
 
     // زمن استجابة البوابة كاملاً تحت قياس واحد — القصة من
@@ -3769,6 +3776,95 @@ class LocalIntakeServer {
           // فلا تسرب ولا إشعال لميت
           final cancelSignal = CommandCancelSignal();
           _liveSignals.add(cancelSignal);
+          // بناء الأمر قبل الفرعين: هوية الاشتقاق واحدة للتسليم وللسجل
+          final command = TrustedCommand(
+            source: source,
+            payloads: payloads,
+            headers: {
+              ..._stringHeaders(request),
+              'x-correlation-id': correlationId,
+            },
+            correlationId: correlationId,
+            admission: admission,
+            cancellation: cancelSignal,
+            binaryPayload: binaryBytes,
+          );
+          // السجل الخادمي (الخيار مسلح والطلب حامل معرف من العميل):
+          // الفحص بعد القبول الكامل وجسم محسوم — الفحص قبل الفرعين فيقرأ
+          // التكرارُ الجاريَ والمنتهيَ على المسارين سواء، والإعادة النص
+          // المخزن لا تنفيذ ثانٍ
+          String? dedupTicketKey;
+          if (config.commandDedup && clientProvidedCid) {
+            final fingerprint = hexEncode(
+              sha256(<int>[
+                ...utf8.encode(request.uri.path),
+                ...outcome.rawBytes!,
+              ]),
+            );
+            final verdict = _commandDedup.enter(
+              command.dedupSource,
+              correlationId,
+              fingerprint,
+            );
+            switch (verdict.kind) {
+              case _DedupVerdictKind.entered:
+                dedupTicketKey = verdict.ticketKey;
+              case _DedupVerdictKind.replay:
+                // الإعادة الحرفية: العقد المخزن وحده لا تنفيذ ثانٍ
+                final stored = verdict.entry!;
+                await _reply(
+                  response,
+                  status: stored.outcome!.ok
+                      ? HttpStatus.ok
+                      : HttpStatus.internalServerError,
+                  json: _dedupBodyJson(stored.outcome!, stored.verbose),
+                  bodyFullyRead: true,
+                );
+                return;
+              case _DedupVerdictKind.duplicateInFlight:
+                response.headers.set('Retry-After', '1');
+                await _replyRejection(
+                  response,
+                  code: 'duplicate_in_flight',
+                  message:
+                      'This command is still running - retry shortly; the '
+                      'stored reply answers when it settles',
+                  bodyFullyRead: true,
+                );
+                return;
+              case _DedupVerdictKind.duplicateSettled:
+                await _replyRejection(
+                  response,
+                  code: 'duplicate_settled',
+                  message:
+                      'This command already ran and settled - its reply was '
+                      'not stored for its size, and it will not run again',
+                  bodyFullyRead: true,
+                );
+                return;
+              case _DedupVerdictKind.correlationReused:
+                await _replyRejection(
+                  response,
+                  code: 'correlation_id_reused',
+                  message:
+                      'This correlation id was already used for a different '
+                      'command (the request fingerprint differs)',
+                  bodyFullyRead: true,
+                );
+                return;
+              case _DedupVerdictKind.ledgerFull:
+                response.headers.set('Retry-After', '1');
+                await _replyRejection(
+                  response,
+                  code: 'ledger_full',
+                  message:
+                      'The dedup ledger share is full of running entries - '
+                      'retry shortly',
+                  bodyFullyRead: true,
+                );
+                return;
+            }
+          }
           // الرد المتدفق: خيار للأمر يطلبه مرسل الطلب بترويسته، والمطفأ
           // يترك السلك حرفاً كما هو (الترويسة مجهولة لا تقرأ). المطلوب
           // يفصل المقبس للإطارات قبل استدعاء المعالج كي يجد sinksه
@@ -3792,23 +3888,11 @@ class LocalIntakeServer {
               source: source,
               verboseErrors: verboseErrors,
               correlationId: correlationId,
+              dedupTicketKey: dedupTicketKey,
             );
             return;
           }
-          final commandFuture = onCommand(
-            TrustedCommand(
-              source: source,
-              payloads: payloads,
-              headers: {
-                ..._stringHeaders(request),
-                'x-correlation-id': correlationId,
-              },
-              correlationId: correlationId,
-              admission: admission,
-              cancellation: cancelSignal,
-              binaryPayload: binaryBytes,
-            ),
-          );
+          final commandFuture = onCommand(command);
           unawaited(
             // سلسلة تمتص خطأ المستقبل: whenComplete المجرد يعيد خطأ
             // المعالج المرمي كخطأ غير معالَج يهرب إلى الـzone — وthen
@@ -3820,6 +3904,25 @@ class LocalIntakeServer {
                   _liveSignals.remove(cancelSignal),
             ),
           );
+          // ختم السجل مركزياً عند حسم المعالج أياً كان حسمه: النتيجة
+          // تختم، والرمي يختم إخفاقاً — فالأمر اليتيم بعد المهلة يختم
+          // حين حسمه فعلاً لا لحظة الرد، والختم الثالث فوق المدخل يُهمل
+          if (dedupTicketKey != null) {
+            unawaited(
+              commandFuture.then<void>(
+                (settledOutcome) => _commandDedup.settleOutcome(
+                  dedupTicketKey,
+                  settledOutcome,
+                  verboseErrors,
+                  _dedupBodyUtf8Length(settledOutcome, verboseErrors),
+                ),
+                onError: (Object _) => _commandDedup.settleFailure(
+                  dedupTicketKey,
+                  verbose: verboseErrors,
+                ),
+              ),
+            );
+          }
           final (awaited, budgetExpired) = await _awaitCommandFuture(
             commandFuture,
             cancelSignal,
@@ -5597,6 +5700,7 @@ class LocalIntakeServer {
     required String source,
     required bool verboseErrors,
     required String correlationId,
+    String? dedupTicketKey,
   }) async {
     final Socket socket;
     try {
@@ -5742,6 +5846,24 @@ class LocalIntakeServer {
         onError: (Object _, StackTrace _) => _liveSignals.remove(cancelSignal),
       ),
     );
+    // ختم السجل مركزياً عند حسم المعالج كما في الرد الواحد: الخاتمة
+    // وحدها ما يخزن — الإطارات لا، واليتيم بعد المهلة يختم حين حسمه
+    if (dedupTicketKey != null) {
+      unawaited(
+        commandFuture.then<void>(
+          (settledOutcome) => _commandDedup.settleOutcome(
+            dedupTicketKey,
+            settledOutcome,
+            verboseErrors,
+            _dedupBodyUtf8Length(settledOutcome, verboseErrors),
+          ),
+          onError: (Object _) => _commandDedup.settleFailure(
+            dedupTicketKey,
+            verbose: verboseErrors,
+          ),
+        ),
+      );
+    }
     final (awaited, budgetExpired) = await _awaitCommandFuture(
       commandFuture,
       cancelSignal,
@@ -6346,5 +6468,239 @@ class LocalIntakeServer {
       await _cutResponseSocket(response);
       unawaited(closing.catchError((Object _, StackTrace _) {}));
     }
+  }
+
+  Map<String, Object> _dedupBodyJson(CommandOutcome result, bool verbose) {
+    // عقد الإعادة الموحد: النتيجة النهائية كما يقرؤها العقد لا إطارات
+    // التقدم ولا شكل الرفض المعلَّم — نص المضيف بقاعدة القص البايتية
+    // نفسها لقواعد المعتمدين
+    if (result.ok) {
+      final pageData = result.data;
+      return pageData == null
+          ? <String, Object>{'ok': true}
+          : <String, Object>{'ok': true, 'data': pageData};
+    }
+    var hostMessage = result.errorMessage ?? 'Command execution failed';
+    final messageCap = config.maxErrorMessageLength;
+    if (messageCap > 0) {
+      final encoded = utf8.encode(hostMessage);
+      if (encoded.length > messageCap) {
+        var cut = messageCap;
+        while (cut > 0 && (encoded[cut] & 0xC0) == 0x80) {
+          cut--;
+        }
+        hostMessage = utf8.decode(encoded.sublist(0, cut));
+      }
+    }
+    return <String, Object>{
+      'ok': false,
+      'error': result.errorCode ?? config.fallbackErrorCode,
+      if (verbose) 'message': hostMessage,
+    };
+  }
+
+  int _dedupBodyUtf8Length(CommandOutcome result, bool verbose) =>
+      utf8.encode(jsonEncode(_dedupBodyJson(result, verbose))).length;
+}
+
+/// One server-side entry: entered before the work runs, settled once
+/// the handler's future resolves (result or throw - a handler orphaned
+/// past its budget settles when its own future settles, not when the
+/// 504 left). The stored reply verdict is never rebuilt nor amended
+/// once settled; a reply body over the storage bound stores the
+/// verdict alone and its retry reads `duplicate_settled`.
+class _ServerDedupEntry {
+  _ServerDedupEntry(this.createdAt, this.source, this.fingerprint);
+
+  final DateTime createdAt;
+
+  /// The derived dedup source this entry keyed under - stored where it
+  /// was born, never re-parsed out of the composite key.
+  final String source;
+  final String fingerprint;
+  bool running = true;
+  CommandOutcome? outcome;
+  bool verbose = false;
+  bool bodyOverCap = false;
+}
+
+/// The verdict of one ledger consultation.
+enum _DedupVerdictKind {
+  entered,
+  replay,
+  duplicateInFlight,
+  duplicateSettled,
+  correlationReused,
+  ledgerFull,
+}
+
+/// A consultation verdict with its payload: a replay carries the stored
+/// verdict and its verbose flag; an entry carries the ticket key the
+/// settle path writes through.
+class _ServerDedupVerdict {
+  const _ServerDedupVerdict(this.kind, {this.ticketKey, this.entry});
+
+  final _DedupVerdictKind kind;
+  final String? ticketKey;
+  final _ServerDedupEntry? entry;
+}
+
+/// The server-side dedup ledger — bounded by eviction, never by refusal
+/// of live work. Keyed by (derived dedup source, client correlation id);
+/// entries are entered only for requests that carried a contract-valid
+/// client id and were accepted whole. Running entries are pinned: a full
+/// per-source share (256) evicts that source's oldest settled entry, a
+/// full global cap (4,096) evicts the ledger-wide oldest settled entry,
+/// and `ledger_full` answers only when every entry in the share is
+/// still running. Entries live ten minutes on a monotonic clock - the
+/// lifetime is a fixed fact here, independent of the handler budget.
+/// The stored reply is the final verdict alone: a streamed command
+/// stores its outcome, never its progress frames, and a reply body over
+/// the 4 KiB storage bound stores the verdict without the body (its
+/// retry reads `duplicate_settled`).
+class _ServerCommandDedup {
+  _ServerCommandDedup({DateTime Function()? now})
+    : _now = now ?? dedupMonotonicClock();
+
+  static const ttl = Duration(minutes: 10);
+  static const perSourceCap = 256;
+  static const totalCap = 4096;
+  static const storedReplyCapBytes = 4 * 1024;
+
+  final DateTime Function() _now;
+  final Map<String, _ServerDedupEntry> _entries = <String, _ServerDedupEntry>{};
+  final Map<String, int> _perSourceCounts = <String, int>{};
+
+  String _key(String dedupSource, String correlationId) =>
+      '$dedupSource\x00$correlationId';
+
+  void _sweep(DateTime now) {
+    final expired = <String>[];
+    _entries.forEach((key, entry) {
+      if (now.isAfter(entry.createdAt.add(ttl))) expired.add(key);
+    });
+    for (final key in expired) {
+      final entry = _entries.remove(key);
+      if (entry != null) _dropSourceCount(entry.source, key);
+    }
+  }
+
+  // المصدر محفوظ على المدخل: الكس المحسوب من المفتاح وحده هشّ (الفاصل
+  // قادر نظرياً على الالتباس) — الحقيقة مخزونة حيث وُلدت
+  void _dropSourceCount(String source, String key) {
+    final left = (_perSourceCounts[source] ?? 1) - 1;
+    if (left <= 0) {
+      _perSourceCounts.remove(source);
+    } else {
+      _perSourceCounts[source] = left;
+    }
+  }
+
+  /// The oldest settled entry under [matches] (null matches all) - null
+  /// when no settled entry qualifies.
+  String? _oldestSettledKey({String? source}) {
+    String? oldestKey;
+    DateTime? oldestAt;
+    _entries.forEach((key, entry) {
+      if (entry.running) return;
+      if (source != null && entry.source != source) return;
+      if (oldestAt == null || entry.createdAt.isBefore(oldestAt!)) {
+        oldestAt = entry.createdAt;
+        oldestKey = key;
+      }
+    });
+    return oldestKey;
+  }
+
+  void _evict(String key) {
+    final entry = _entries.remove(key);
+    if (entry != null) _dropSourceCount(entry.source, key);
+  }
+
+  /// Consults the ledger for this (dedup source, correlation id) pair
+  /// under the [fingerprint] of the exact request. A new pair is entered
+  /// and carries its ticket key back; a same-pair retry replays the
+  /// stored verdict, reads `duplicate_in_flight` while the first is
+  /// running, or reads `duplicate_settled` when the stored reply was
+  /// over the storage bound; a same id over a different fingerprint
+  /// refuses without touching the entry; a full share of running
+  /// entries refuses `ledger_full` after the eviction rules found
+  /// nothing to evict.
+  _ServerDedupVerdict enter(
+    String dedupSource,
+    String correlationId,
+    String fingerprint,
+  ) {
+    final now = _now();
+    _sweep(now);
+    final key = _key(dedupSource, correlationId);
+    final existing = _entries[key];
+    if (existing != null) {
+      if (existing.fingerprint != fingerprint) {
+        return const _ServerDedupVerdict(_DedupVerdictKind.correlationReused);
+      }
+      if (existing.running) {
+        return const _ServerDedupVerdict(_DedupVerdictKind.duplicateInFlight);
+      }
+      if (existing.bodyOverCap) {
+        return const _ServerDedupVerdict(_DedupVerdictKind.duplicateSettled);
+      }
+      return _ServerDedupVerdict(_DedupVerdictKind.replay, entry: existing);
+    }
+    final sourceCount = _perSourceCounts[dedupSource] ?? 0;
+    if (sourceCount >= perSourceCap) {
+      // حصة المصدر ممتلئة: أقدم منتهٍ من مصدره وحده يُطرد — والجاري
+      // مثبّت لا يُطرد أبداً؛ بلا منتهٍ في الحصة فالرد ال503 حرفاً
+      final victim = _oldestSettledKey(source: dedupSource);
+      if (victim == null) {
+        return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
+      }
+      _evict(victim);
+    } else if (_entries.length >= totalCap) {
+      // السقف الكلي ممتلئ والحصة غيره: أقدم منتهٍ في السجل كله يُطرد —
+      // الثمن المعلن: طرد منتهي مصادر أخرى قبل رفض أمر حي
+      final victim = _oldestSettledKey();
+      if (victim == null) {
+        return const _ServerDedupVerdict(_DedupVerdictKind.ledgerFull);
+      }
+      _evict(victim);
+    }
+    _entries[key] = _ServerDedupEntry(now, dedupSource, fingerprint);
+    _perSourceCounts[dedupSource] = sourceCount + 1;
+    return _ServerDedupVerdict(_DedupVerdictKind.entered, ticketKey: key);
+  }
+
+  /// Settles the entry with the handler's final outcome - the stored
+  /// verdict that every later retry reads. A settle for an unknown or
+  /// already-settled entry does nothing: the first settle of a running
+  /// entry wins, and a verdict is never rebuilt or amended.
+  void settleOutcome(
+    String? key,
+    CommandOutcome outcome,
+    bool verbose,
+    int storedBodyUtf8Length,
+  ) {
+    final entry = _entries[key];
+    if (entry == null || !entry.running) return;
+    entry
+      ..running = false
+      ..outcome = outcome
+      ..verbose = verbose
+      ..bodyOverCap = storedBodyUtf8Length > storedReplyCapBytes;
+  }
+
+  /// Settles an entry whose handler threw - the failure verdict replays
+  /// as the honest outcome of a possibly-executed command.
+  void settleFailure(String? key, {bool verbose = false}) {
+    settleOutcome(
+      key,
+      const CommandOutcome(
+        ok: false,
+        errorCode: 'command_failed',
+        errorMessage: 'The command failed; see the host log',
+      ),
+      verbose,
+      0,
+    );
   }
 }

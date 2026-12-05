@@ -98,6 +98,11 @@ const Map<String, IntakeRejectSpec> intakeRejectionRegistry =
       'method_not_allowed': IntakeRejectSpec(405),
       'request_timeout': IntakeRejectSpec(408),
       'ws_idle_timeout': IntakeRejectSpec(408),
+      // 409 - the server-side dedup ledger's replay discipline (readable
+      // replies with a correlation id, never fast-path cuts)
+      'correlation_id_reused': IntakeRejectSpec(409),
+      'duplicate_in_flight': IntakeRejectSpec(409),
+      'duplicate_settled': IntakeRejectSpec(409),
       // 413 / 415
       'payload_too_complex': IntakeRejectSpec(413),
       'payload_too_large': IntakeRejectSpec(413),
@@ -112,6 +117,7 @@ const Map<String, IntakeRejectSpec> intakeRejectionRegistry =
       'token_locked': IntakeRejectSpec(429),
       // 503 / 504
       'handler_timeout': IntakeRejectSpec(504),
+      'ledger_full': IntakeRejectSpec(503),
       'origin_seat_limit': IntakeRejectSpec(503, immediateCut: true),
       'protection_disposed': IntakeRejectSpec(503),
       'server_busy': IntakeRejectSpec(503, immediateCut: true),

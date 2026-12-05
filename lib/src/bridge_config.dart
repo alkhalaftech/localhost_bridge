@@ -34,6 +34,7 @@ class BridgeConfig {
     this.maxErrorMessageLength = 0,
     this.acceptBinaryBodies = false,
     this.allowStreamingReplies = false,
+    this.commandDedup = true,
     this.wsPath,
     this.localPages,
     this.requestTimeout = const Duration(seconds: 30),
@@ -338,6 +339,36 @@ class BridgeConfig {
   /// `progress_data_too_large` and fires the command's cancel signal, so
   /// a flooding handler wraps up instead of writing into a closed reply.
   final bool allowStreamingReplies;
+
+  /// The server-side command dedup ledger - `true` (the default) arms it:
+  /// a request whose client sent a contract-valid `X-Correlation-Id` and
+  /// was accepted whole is entered after its admission settled (and after
+  /// a paired request's body proved itself), keyed by the command's
+  /// derived dedup identity and that id. A retry with the same id and the
+  /// same request fingerprint (SHA-256 over the path and the exact body
+  /// bytes) reads the stored reply and executes nothing; the same id over
+  /// a different fingerprint refuses `409 correlation_id_reused` without
+  /// touching the entry; a retry racing a still-running command reads
+  /// `409 duplicate_in_flight`; a reply whose stored form is over the
+  /// 4 KiB storage bound settles as a verdict alone and its retry reads
+  /// `409 duplicate_settled` - the command never runs twice either way.
+  /// The ledger is bounded by eviction, not refusal: a full per-source
+  /// share (256 live entries) evicts that source's oldest settled entry,
+  /// a full global cap (4,096) evicts the ledger-wide oldest settled
+  /// entry, and a running entry is never evicted - `503 ledger_full`
+  /// answers only while every entry in the share (or the ledger) is
+  /// still running, bounded in practice by the seat caps. Entries live
+  /// 10 minutes on a monotonic clock - fixed, independent of
+  /// `handlerTimeout` (the retry decision belongs to the client's own
+  /// timeout, and `noHandlerTimeout` changes nothing here);
+  /// `duplicate_in_flight` and `ledger_full` carry `Retry-After: 1`. A
+  /// streamed reply stores its final verdict alone - never the progress
+  /// frames - so a retry after the stream finished reads the final
+  /// outcome as one ordinary JSON reply. `false` restores the previous
+  /// releases' behavior letter for letter: every request executes and
+  /// no dedup code ever answers. The host can still wrap `onCommand`
+  /// with the package's `idempotentCommand` helper under either setting.
+  final bool commandDedup;
 
   /// The WebSocket channel's path - when non-null, a `GET` upgrade
   /// handshake on exactly this path is answered with a WebSocket upgrade
