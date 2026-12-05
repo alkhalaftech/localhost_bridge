@@ -120,5 +120,6 @@ const Map<String, IntakeRejectSpec> intakeRejectionRegistry =
       'ledger_full': IntakeRejectSpec(503),
       'origin_seat_limit': IntakeRejectSpec(503, immediateCut: true),
       'protection_disposed': IntakeRejectSpec(503),
+      'replay_memory_full': IntakeRejectSpec(503),
       'server_busy': IntakeRejectSpec(503, immediateCut: true),
     };

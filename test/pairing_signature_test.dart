@@ -473,6 +473,7 @@ void main() {
     // طوابع فريدة محكومة داخل نافذة الانحراف: كل توقيع صحيح يسجل طابعه
     final base = DateTime.now().millisecondsSinceEpoch;
     var accepted = 0;
+    IntakeRejection? full;
     for (var i = 0; i < 4100; i++) {
       final a = await pr.admit(
         origin: 'https://portal.example',
@@ -486,15 +487,35 @@ void main() {
         correlationId: 'c$i',
       );
       a.settle();
-      if (a.rejection == null) accepted++;
+      if (a.rejection == null) {
+        accepted++;
+      } else {
+        full ??= a.rejection;
+      }
     }
     expect(
       accepted,
-      4100,
-      reason: 'fresh unique stamps never collide in the cache',
+      4096,
+      reason:
+          'the cap refuses the newest proof - there is no eviction '
+          'past the cap, ever',
     );
-    // وفوق السقف الطرد الأقدم: إعادة طابع خارج نافذة الانحراف تُرفض من
-    // فحص الانحراف — الفيضان لا يفتح نافذة إعادة أيا كان مصيره بالذاكرة
+    expect(
+      full?.code,
+      'replay_memory_full',
+      reason:
+          'the flood reads the capacity code, not a fresh rejection '
+          'invention',
+    );
+    expect(full?.status, 503);
+    expect(
+      full?.retryAfterMs,
+      isNotNull,
+      reason: 'the honest retry hint travels with the refusal',
+    );
+    // والطابع خارج نافذة الانحراف يرفض من فحص الانحراف — النضارة تحكم
+    // قبل أي ذاكرة (الفيضان لا يفتح نافذة إعادة أيا كان مصيره
+    // بالذاكرة، وبلا طرد فما خُزن باقٍ بذاكرة الإعادة)
     final evicted = _sign(
       token: token,
       pairingId: pairingId,
