@@ -1164,16 +1164,19 @@ class IntakeProtection {
       _sweepPairingSessions();
       // محاولة خاطئة تُحسب على أصله في كل جلسة حية — كان يمكن أن
       // تستهدف أيّها. الحكم قبل التسعير: المنفق هو من بلغ الميزانية
-      // قبل هذه المحاولة، فالمحاولات الخمس كلها تُجاب invalid
-      // والسادسة وحدها 429 لذلك الأصل وحده
-      var thisOriginSpent = false;
+      // قبل هذه المحاولة على كل الجلسات الحية معاً — فالجلسة الوليدة
+      // بميزانيتها الكاملة لكل أصل مهما أنفقت جلسة أقدم ما زالت حية،
+      // والمحاولات الخمس على الجلسة الواحدة تُجاب invalid والسادسة
+      // وحدها 429 لذلك الأصل وحده. والتسعير يبقى على كل جلسة حية
+      // ما دام الباب مفتوحاً فيظل مجموع الخمسين قابل الوصول
+      var thisOriginSpent = _pairingSessions.isNotEmpty;
       var longestRemainderMs = 0;
       for (final session in _pairingSessions.values) {
-        if ((session.wrongAttemptsByOrigin[key] ?? 0) >= _pairGuessBudget) {
-          thisOriginSpent = true;
-          final remainder = session.expiresAtMs - _now;
-          if (remainder > longestRemainderMs) longestRemainderMs = remainder;
+        if ((session.wrongAttemptsByOrigin[key] ?? 0) < _pairGuessBudget) {
+          thisOriginSpent = false;
         }
+        final remainder = session.expiresAtMs - _now;
+        if (remainder > longestRemainderMs) longestRemainderMs = remainder;
       }
       if (thisOriginSpent) {
         _noteAuthority(
