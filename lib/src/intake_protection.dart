@@ -1735,14 +1735,6 @@ class IntakeProtection {
   /// could agree on.
   static final RegExp _pairTokenHex = RegExp(r'^[0-9a-f]{64}$');
 
-  /// SHA-256 over the empty byte sequence - the body line a credential
-  /// message with no body signs. The channel admission message carries no
-  /// command, so its proof binds the empty body; the HTTP door instead
-  /// proves the bytes that actually arrive through
-  /// [IntakeAdmission.provesBody]. Lowercase hex, the same encoding every
-  /// signer emits.
-  static final String blankBodySha256 = hexEncode(sha256(const <int>[]));
-
   /// The outcome of one proof verification - pure, no state touched. The
   /// internal failure name travels the muted security line only.
   _PairCheck _verifyPairProof(
@@ -2493,8 +2485,9 @@ class IntakeProtection {
   ///
   /// The body hash decides where the signature is judged. Pass it and the
   /// whole verification completes in place - the channel admission message
-  /// (which carries no body, so it signs [IntakeProtection.blankBodySha256]),
-  /// the host feed (which signs the body it holds), and every command on a
+  /// (which carries no body, so its body line is the SHA-256 of the empty
+  /// byte sequence), the host feed (which signs the body it holds), and
+  /// every command on a
   /// paired channel verify this way. Leave it null and only the pre-body
   /// checks run here (shape, id, expiry, origin, stamp, replay); the
   /// signature half is deferred to [IntakeAdmission.provesBody] against the

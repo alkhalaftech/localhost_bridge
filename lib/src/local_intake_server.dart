@@ -2679,6 +2679,13 @@ class LocalIntakeServer {
       ? config.maxSeatsPerOrigin
       : _wsPreauthPoolCap;
 
+  // تجزئة الفراغ الثابتة: SHA-256 على التتابع الفارغ سداسياً صغيراً —
+  // سطر الجسم الذي توقّع به رسالة اعتماد القناة، فهي بلا جسم أمر فيمضي
+  // إثباتُها الفراغَ حصراً؛ أبواب HTTP بدل ذلك تثبت البايتات التي وصلت
+  // فعلاً عبر provesBody. ثابت خاص بالخادم: لا قارئ خارج هذه المكتبة
+  // يحتاجه، وشكل الإثبات العام يبقى id.stamp.sig
+  static final String _blankBodySha256 = hexEncode(sha256(const <int>[]));
+
   // عدّادا الحوض: الكلي وخانات الأصول المطبَّعة. لا يحجز أي منهما
   // مقعد أمر، وخانة كل قناة تخرج عند موتها أو عند رفض اعتمادها أو
   // عند انتقالها إلى مقعدها في لحظة القبول
@@ -4685,7 +4692,7 @@ class LocalIntakeServer {
       origin: origin,
       bridgeToken: authToken,
       pairingProof: authProof,
-      proofBodySha256: IntakeProtection.blankBodySha256,
+      proofBodySha256: _blankBodySha256,
       path: config.wsPath ?? '/',
       method: 'WS',
       correlationId: authCid,
