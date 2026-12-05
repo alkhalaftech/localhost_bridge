@@ -120,7 +120,7 @@ Future<(HttpClientResponse, String)> _send(
   HttpClient client,
   int port, {
   String? cid,
-  String body = 'ping',
+  String? body = 'ping',
   String origin = _portal,
   bool stream = false,
 }) async {
@@ -132,7 +132,11 @@ Future<(HttpClientResponse, String)> _send(
   if (origin.isNotEmpty) request.headers.set('Origin', origin);
   if (cid != null) request.headers.set('X-Correlation-Id', cid);
   if (stream) request.headers.set('X-Bridge-Stream', 'events');
-  request.add(utf8.encode(body));
+  // الجسم القابل للإبطال لنداء فيض حصة الأصول وحده: رفض الحصة يبثّ رده
+  // قبل قراءة أي جسم ثم يقطع فورا — والجسم غير المقروء في مكمن
+  // الاستقبال يجعل الإغلاق RST يبتلع الرد قبل أن يقرأه العميل، فنداء
+  // الفيض يمرر بلا جسم ليكون الإغلاق هادئا بعد الرد المفرَّغ
+  if (body != null) request.add(utf8.encode(body));
   final response = await request.close();
   final text = await response.transform(utf8.decoder).join();
   return (response, text);
@@ -224,11 +228,13 @@ void main() {
       // الستة عشر أخذت مقاعدها ومداخلها جارية في السجل — حاجز حتمي
       // على التقاط الفرق لا نوم
       await h.waitCaptured(16);
+      // الفيض بلا جسم: رفض الحصة يُبثّ قبل قراءة أي جسم (القطع الفوري
+      // الموثق) فلا بايتات غير مقروءة تجعل إغلاق RST يبتلع الرد المفرَّغ
       final (overflowRes, overflowBody) = await _send(
         client,
         port,
         cid: 'overflow',
-        body: 'overflow',
+        body: null,
       );
       expect(
         overflowRes.statusCode,

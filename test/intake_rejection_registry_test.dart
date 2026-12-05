@@ -1398,7 +1398,11 @@ void main() {
           'scenario is a dead row, and a server code with no row fails the '
           'resolver before it ever reaches this walk',
     );
-  }, timeout: const Timeout(Duration(seconds: 120)));
+    // ثقل المشي لا علة تعليق فيه: حالة ledger_full تثبت 256 وصلاً حياً
+    // بالسلك بحاجز حتمي على مقاعد مرتفعة، وحالة replay_memory_full تمشي
+    // 4,097 إثبات اقتران موقّعاً فرادى على السلك — والمشي كلُّه بالترتيب
+    // فالخمس دقائق تسعه بهوامش على مُشغِّل بطيء
+  }, timeout: const Timeout(Duration(minutes: 5)));
 
   test('stop over fifty stuck incomplete-body sockets returns inside two '
       'seconds and every hanger is dead after the window', () async {

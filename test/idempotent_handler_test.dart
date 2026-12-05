@@ -50,6 +50,10 @@ LocalIntakeServer _dedupServer(
   telemetry: const SilentTelemetry(),
   correlationIdGenerator: () => 'witness-gen',
   handlerTimeout: const Duration(milliseconds: 300),
+  // عزل المشهود: سجل الخادم يسبق أداة المضيف فيجيب 409 قبل رفضها 500 —
+  // والعهدة في هذا الملف على أداة المضيف وحدها، وسلوك 409 الخادمي له
+  // شاهده الخاص في server_dedup_test.dart
+  config: const BridgeConfig(commandDedup: false),
   protection: IntakeProtection(telemetry: const SilentTelemetry())
     ..update(policy: const OriginPolicy(allowed: ['https://dedup.test'])),
 );
@@ -65,6 +69,9 @@ LocalIntakeServer _floodServer(DedupLedger ledger, List<String> executions) =>
       telemetry: const SilentTelemetry(),
       correlationIdGenerator: () => 'witness-gen',
       handlerTimeout: const Duration(milliseconds: 300),
+      // عزل المشهود ذاته: امتلاء الدفتر هنا امتلاء أداة المضيف لا
+      // سجل الخادم — فيحكم الرمز الملقى على أداة المضيف وحدها
+      config: const BridgeConfig(commandDedup: false),
       protection: IntakeProtection(telemetry: const SilentTelemetry())
         ..update(policy: const OriginPolicy(allowed: ['https://dedup.test'])),
     );
@@ -241,6 +248,9 @@ void main() {
       telemetry: const SilentTelemetry(),
       correlationIdGenerator: () => 'witness-gen',
       handlerTimeout: const Duration(milliseconds: 300),
+      // عزل المشهود ذاته: السجل الخادمي لا علاقة له بثقة الصفحة هنا،
+      // والرفض المشهود هو رفض أداة المضيف وحدها
+      config: const BridgeConfig(commandDedup: false),
       protection: IntakeProtection(telemetry: const SilentTelemetry())
         ..update(policy: const OriginPolicy(allowed: ['https://dedup.test'])),
     );

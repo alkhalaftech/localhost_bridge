@@ -64,9 +64,33 @@ Future<WebSocket> _tokenChannel(int port, {String origin = _portal}) async {
   return ws;
 }
 
-Future<Map<String, Object?>> _nextFrame(WebSocket ws) async {
-  final frame = await ws.first;
-  return jsonDecode(frame as String) as Map<String, Object?>;
+/// Collects the channel's frames until [count] arrive, each decoded into
+/// the reply map the server writes, and cancels its single subscription
+/// once they are in - the WebSocket stream is single-subscription, so a
+/// second listen on the same socket would throw outright.
+Future<List<Map<String, Object?>>> _readFrames(
+  WebSocket ws,
+  int count, {
+  Duration limit = const Duration(seconds: 5),
+}) async {
+  final frames = <Map<String, Object?>>[];
+  final done = Completer<void>();
+  late final StreamSubscription<Object?> sub;
+  sub = ws.listen(
+    (m) {
+      frames.add(jsonDecode(m as String) as Map<String, Object?>);
+      if (frames.length >= count && !done.isCompleted) done.complete();
+    },
+    onDone: () {
+      if (!done.isCompleted) done.complete();
+    },
+    onError: (Object _) {
+      if (!done.isCompleted) done.complete();
+    },
+  );
+  await done.future.timeout(limit);
+  unawaited(sub.cancel());
+  return frames;
 }
 
 void main() {
@@ -76,15 +100,29 @@ void main() {
     final srv = _wsServer(h);
     final port = await srv.start(preferredPort: 0);
     WebSocket? ws;
+    StreamSubscription<Object?>? frames;
     try {
       ws = await _tokenChannel(port);
+      // مشترك واحد على المقبس كله: دفق الاشتراك الوحيد يرمي على أي
+      // استماع ثانٍ، والأمر الصالح يُرسل بعد قراءة رد الرفض فقط كي يُقرأ
+      // صفر التنفيذ قبل أن يجرِ الأمر التالي
+      final badFrame = Completer<Map<String, Object?>>();
+      final goodFrame = Completer<Map<String, Object?>>();
+      frames = ws.listen((m) {
+        final decoded = jsonDecode(m as String) as Map<String, Object?>;
+        if (!badFrame.isCompleted) {
+          badFrame.complete(decoded);
+        } else if (!goodFrame.isCompleted) {
+          goodFrame.complete(decoded);
+        }
+      });
       ws.add(
         jsonEncode(<String, Object?>{
           'correlationId': 'bad id!',
           'payload': 'go',
         }),
       );
-      final bad = await _nextFrame(ws);
+      final bad = await badFrame.future;
       expect(bad['ok'], false);
       expect(bad['error'], 'bad_request');
       expect(h.executed, 0, reason: 'the disallowed id executes nothing');
@@ -92,12 +130,12 @@ void main() {
       ws.add(
         jsonEncode(<String, Object?>{'correlationId': 'ok-1', 'payload': 'go'}),
       );
-      final good = await _nextFrame(ws);
+      final good = await goodFrame.future;
       expect(good['ok'], true);
       expect(h.executed, 1);
     } finally {
+      unawaited(frames?.cancel());
       await ws?.close();
-      clientCleanup(ws);
       await srv.stop().timeout(const Duration(seconds: 10));
     }
   }, skip: _channelSkip);
@@ -109,15 +147,29 @@ void main() {
     final port = await srv.start(preferredPort: 0);
     WebSocket? first;
     WebSocket? second;
+    StreamSubscription<Object?>? firstFrames;
     try {
       first = await _tokenChannel(port);
+      // مشترك واحد على المقبس الأول: دفق الاشتراك الوحيد يرمي على أي
+      // استماع ثانٍ، والإعادة تُرسل بعد قراءة الرد الأول فقط كي تجيد
+      // المخزنُ حكماً مخزناً لا سباقاً جارياً
+      final firstReplyFrame = Completer<Map<String, Object?>>();
+      final retryReplyFrame = Completer<Map<String, Object?>>();
+      firstFrames = first.listen((m) {
+        final decoded = jsonDecode(m as String) as Map<String, Object?>;
+        if (!firstReplyFrame.isCompleted) {
+          firstReplyFrame.complete(decoded);
+        } else if (!retryReplyFrame.isCompleted) {
+          retryReplyFrame.complete(decoded);
+        }
+      });
       first.add(
         jsonEncode(<String, Object?>{
           'correlationId': 'chan-1',
           'payload': 'go',
         }),
       );
-      final firstReply = await _nextFrame(first);
+      final firstReply = await firstReplyFrame.future;
       expect(firstReply['ok'], true);
       // إعادة بنفس المعرف على القناة نفسها: المخزن لا تنفيذ ثانٍ
       first.add(
@@ -126,7 +178,7 @@ void main() {
           'payload': 'go',
         }),
       );
-      final retryReply = await _nextFrame(first);
+      final retryReply = await retryReplyFrame.future;
       expect(retryReply['ok'], true);
       expect(
         retryReply,
@@ -145,7 +197,7 @@ void main() {
           'payload': 'go',
         }),
       );
-      final secondReply = await _nextFrame(second);
+      final secondReply = (await _readFrames(second, 1)).single;
       expect(secondReply['ok'], true);
       expect(secondReply, firstReply);
       expect(
@@ -156,10 +208,9 @@ void main() {
             'source, so the second channel reads the first verdict',
       );
     } finally {
+      unawaited(firstFrames?.cancel());
       await first?.close();
       await second?.close();
-      clientCleanup(first);
-      clientCleanup(second);
       await srv.stop().timeout(const Duration(seconds: 10));
     }
   }, skip: _channelSkip);
@@ -172,11 +223,14 @@ void main() {
     WebSocket? ws;
     try {
       ws = await _tokenChannel(port);
+      // الأمران بلا معرف لا يدخلان السجل أصلاً فلا سباق بينهما —
+      // يُرسلان معاً ويجيان بالترتيب على استماع وحيد
       ws.add(jsonEncode(<String, Object?>{'payload': 'go'}));
-      final firstReply = await _nextFrame(ws);
+      ws.add(jsonEncode(<String, Object?>{'payload': 'go'}));
+      final replies = await _readFrames(ws, 2);
+      final firstReply = replies[0];
+      final secondReply = replies[1];
       expect(firstReply['ok'], true);
-      ws.add(jsonEncode(<String, Object?>{'payload': 'go'}));
-      final secondReply = await _nextFrame(ws);
       expect(secondReply['ok'], true);
       expect(
         h.executed,
@@ -194,16 +248,7 @@ void main() {
       );
     } finally {
       await ws?.close();
-      clientCleanup(ws);
       await srv.stop().timeout(const Duration(seconds: 10));
     }
   }, skip: _channelSkip);
-}
-
-// تفريغ مستقبل العميل تحت الرد — القناة أُغلقت بنفسها فالمستقبِل يبقى
-// عالقاً إن لم يُلغَ صراحة
-void clientCleanup(WebSocket? ws) {
-  if (ws != null) {
-    unawaited(ws.drain<void>().catchError((Object _) {}));
-  }
 }
