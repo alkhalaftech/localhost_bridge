@@ -75,9 +75,10 @@ String _fillerToken(int i) =>
 // الحقيقية (نافذة الانحراف تُقاس عليها لا على الساعة المحقونة)
 String _sign({required String token, required String pairingId}) {
   final stamp = DateTime.now().millisecondsSinceEpoch;
-  // سطر الجسم الأخير: جسم الشهادات هنا الفراغ الصامت
+  // سطرا معرف الارتباط والجسم فراغاً هنا: نداء admit بلا معرف، وجسم
+  // الشهادات الفراغ الصامت — والنص الموقَّع يحمل السطرين مهما كانا فراغين
   final bodySha = hexEncode(sha256(utf8.encode('')));
-  final canonical = 'v1\n$pairingId\n$stamp\nPOST\n/\n$bodySha';
+  final canonical = 'v1\n$pairingId\n$stamp\nPOST\n/\n\n$bodySha';
   final keyBytes = [
     for (var i = 0; i + 1 < token.length; i += 2)
       int.parse(token.substring(i, i + 2), radix: 16),
@@ -188,10 +189,17 @@ void main() {
         reason: 'the house has room after the sweep',
       );
       // توقيع جديد (طابع جديد فلا إعادة) يثبت أن سجل الحي خرج من الكنس
-      // سليماً وقبوله بمسار الربط المقترن نفسه
+      // سليماً وقبوله بمسار الربط المقترن نفسه. باب admit بلا تجزئة
+      // جسم حاضرة يُرجئ حكم التوقيع: البايتات الواردة (الفراغ هنا)
+      // تُحكَم أولاً فتُفتح التسوية — التسوية قبل الإثبات خطأ صارخ
       final a = await pr.admit(
         origin: 'https://portal.example',
         pairingProof: _sign(token: liveToken, pairingId: liveId),
+      );
+      expect(
+        a.provesBody(utf8.encode('')),
+        isTrue,
+        reason: 'the deferred proof signs the empty body these bytes are',
       );
       a.settle();
       expect(

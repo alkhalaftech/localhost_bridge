@@ -267,6 +267,9 @@ void main() {
       method: 'POST',
       path: '/',
       pairingProof: proof,
+      // النص الموقَّع يضم سطر معرف الارتباط — فالباب يحمله نفسه الذي
+      // وُقِّع عليه وإلا خالف التوقيع
+      correlationId: 'confirm-bound',
       proofBodySha256: hexEncode(sha256(utf8.encode(''))),
     );
     a.settle();
