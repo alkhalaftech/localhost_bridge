@@ -1,0 +1,3 @@
+test/server_dedup_test.dart | a retry after a streamed reply finished reads the final outcome alone, with no progress frames
+test/intake_rejection_registry_test.dart | walks the whole rejection registry on the live wire: registered status, the literal code in the body, and the registered close flavor
+@stable test/ws_channel_correlation_test.dart | a channel command with a valid correlation id enters the dedup by its channel source
