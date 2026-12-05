@@ -1,10 +1,13 @@
 // مُقارِنُ شاهدِ الأمن: يقرأُ ملفَّ أحداثِ JSON الذي يكتبه مُشغِّلُ
 // الاختباراتِ بـ--file-reporter=json:<مسار>، ويحكمُ على التشغيلِ:
-// يسمّيُ الاختباراتِ الحمراءَ برسائلِها، ويقارنُ مجموعةَ الحمراءَ
-// بالقائمةِ المتوقّعةِ إن حُملَت، ويحمرّ أيضًا عند عجزِ القراءةِ أو
-// انقطاعِ التشغيلِ قبلَ نهايتِه أو تناقضِ حدثِ الإنهاءِ معِ الحمراءَ.
-// الاعتمادُ هنا dart:io وdart:convert حصرًا حتى يجري السكربتُ
-// بـ`dart run` في سيرِ الشاهدِ دونَ أيِّ تبعيةٍ خارجية.
+// يسمّيُ الاختباراتِ الحمراءَ برسائلِها كاملةً بأسطرِها الجديدةِ
+// (تُهرَّبُ %0A في التعليقِ حتى تُقرأ Expected وActual وWhich) ومع
+// كلِّ حمراءٍ أولُ إطارٍ من تتبعِها يخصُّ ملفَ الاختبارِ، ويقارنُ
+// مجموعةَ الحمراءَ بالقائمةِ المتوقّعةِ إن حُملَت، ويحمرّ أيضًا عند
+// عجزِ القراءةِ أو انقطاعِ التشغيلِ قبلَ نهايتِه أو تناقضِ حدثِ
+// الإنهاءِ معِ الحمراءَ. الاعتمادُ هنا dart:io وdart:convert حصرًا
+// حتى يجري السكربتُ بـ`dart run` في سيرِ الشاهدِ دونَ أيِّ تبعيةٍ
+// خارجية.
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,22 +15,29 @@ import 'dart:io';
 /// verdict notice included.
 const int _maxComments = 10;
 
-/// How much of a message the log and the annotations keep.
+/// How much of a message the log keeps.
 const int _maxMessageLength = 2000;
+
+/// How much of a message one annotation keeps: deep enough to carry the
+/// Expected, Actual, and Which lines of a matcher failure whole, small
+/// enough to stay well inside the annotation body limit once the
+/// newlines and the stack frame join it.
+const int _annotationMessageLength = 1200;
 
 /// The separator between the suite path and the test name in a full
 /// test name.
 const String _nameSeparator = ' | ';
 
 /// One red test as the report records it: which suite file it lives in,
-/// its full name as the start event carried it, and the message the
-/// first error event for it bore.
+/// its full name as the start event carried it, and the message and
+/// stack trace the first error event for it bore.
 class RedTest {
   /// Creates the record for one test the report marked red.
   RedTest({
     required this.suitePath,
     required this.testName,
     required this.message,
+    required this.stackTrace,
   });
 
   /// The suite file path, made relative to the package root.
@@ -39,6 +49,10 @@ class RedTest {
   /// The first error event's message, or the placeholder for a red
   /// whose error event never arrived.
   final String message;
+
+  /// The first error event's stack trace, or the empty string when the
+  /// event carried none.
+  final String stackTrace;
 
   /// The composite name an expected file lists this test by.
   String get name => '$suitePath$_nameSeparator$testName';
@@ -159,6 +173,7 @@ RunReport _readReport(String path) {
   final suitePaths = <int, String>{};
   final startedTests = <int, _StartedTest>{};
   final errorMessages = <int, String>{};
+  final errorStackTraces = <int, String>{};
   var lineNumber = 0;
   for (final line in lines) {
     lineNumber++;
@@ -202,6 +217,10 @@ RunReport _readReport(String path) {
       final Object? error = decoded['error'];
       if (id != null && error != null && !errorMessages.containsKey(id)) {
         errorMessages[id] = error.toString();
+        final Object? stackTrace = decoded['stackTrace'];
+        if (stackTrace != null) {
+          errorStackTraces[id] = stackTrace.toString();
+        }
       }
     } else if (type == 'testDone') {
       final int? id = _asInt(decoded['testID']);
@@ -219,6 +238,7 @@ RunReport _readReport(String path) {
             suitePath: started?.suitePath ?? '<unknown suite>',
             testName: started?.testName ?? 'test id $id',
             message: errorMessages[id] ?? '(no error event)',
+            stackTrace: errorStackTraces[id] ?? '',
           ),
         );
       }
@@ -360,7 +380,7 @@ void _emit(RunReport report, WitnessVerdict verdict) {
     comments.add(
       '::error file=${_sanitizeProperty(red.suitePath)},'
       'title=${_sanitizeProperty(red.testName)}::'
-      '${_escape(_firstLine(_truncate(red.message)))}',
+      '${_escape(_redAnnotationBody(red))}',
     );
   }
   for (final ExpectedName name in verdict.expectedButPassed) {
@@ -374,7 +394,7 @@ void _emit(RunReport report, WitnessVerdict verdict) {
     comments.add(
       '::notice file=${_sanitizeProperty(red.suitePath)},'
       'title=${_sanitizeProperty(red.testName)}::'
-      '${_escape(_firstLine(_truncate(red.message)))}',
+      '${_escape(_redAnnotationBody(red))}',
     );
   }
   if (comments.length > _maxComments - 1) {
@@ -423,6 +443,33 @@ String _firstLine(String text) {
   return i < 0 ? text : text.substring(0, i);
 }
 
+/// The first stack frame belonging to the red test's own suite file:
+/// a `#`-prefixed frame line whose location names the suite path. The
+/// first frame overall often lives in the matcher or the framework, so
+/// belonging is the filter - and a trace with no frame in the suite
+/// file contributes nothing rather than a frame that points elsewhere.
+String? _suiteFrame(RedTest red) {
+  for (final String rawLine in red.stackTrace.split('\n')) {
+    final String line = rawLine.trim();
+    if (!line.startsWith('#')) continue;
+    if (line.replaceAll('\\', '/').contains(red.suitePath)) return line;
+  }
+  return null;
+}
+
+/// The annotation body for one red: the message kept whole up to the
+/// annotation ceiling - newlines included, so a matcher failure reads
+/// with its Expected, Actual, and Which lines instead of its first
+/// line only - followed by the stack frame that belongs to the test
+/// file when the trace carries one.
+String _redAnnotationBody(RedTest red) {
+  final String message = red.message.length <= _annotationMessageLength
+      ? red.message
+      : red.message.substring(0, _annotationMessageLength);
+  final String? frame = _suiteFrame(red);
+  return frame == null ? message : '$message\nframe: $frame';
+}
+
 /// Escapes an annotation body: a percent sign and a newline are the two
 /// characters the workflow command syntax reserves.
 String _escape(String body) =>
@@ -438,7 +485,8 @@ String _sanitizeProperty(String value) =>
 /// runner emits: a suite, a test that passes or fails, the done event.
 /// A [doneSuccess] of null writes a done event with no success flag -
 /// what the runner emits when the engine is closed before the run
-/// completes.
+/// completes. [stackTrace] rides the error event the way the real one
+/// carries a failure's trace.
 String _ndjson({
   required String suitePath,
   required String testName,
@@ -446,6 +494,7 @@ String _ndjson({
   bool emitDone = true,
   bool? doneSuccess = true,
   String errorMessage = 'synthetic failure message',
+  String stackTrace = '',
 }) {
   final events = <Map<String, Object?>>[
     <String, Object?>{
@@ -472,7 +521,7 @@ String _ndjson({
         'type': 'error',
         'testID': 2,
         'error': errorMessage,
-        'stackTrace': '',
+        'stackTrace': stackTrace,
         'isFailure': true,
       },
     <String, Object?>{
@@ -507,9 +556,11 @@ bool _selftestCase(
 
 /// The selftest: eight synthetic runs judged by the same reader and
 /// judge the real verdict uses, covering a clean green, the exact
-/// expected red, the bare red, the mismatch in both directions, the cut
-/// run, the contradicting done event, the missing file, and a matching
-/// expected red under a done event whose success flag is missing.
+/// expected red whose annotation must carry the multi-line message and
+/// the suite-owned stack frame, the bare red, the mismatch in both
+/// directions, the cut run, the contradicting done event, the missing
+/// file, and a matching expected red under a done event whose success
+/// flag is missing.
 bool _selftest() {
   final Directory dir = Directory.systemTemp.createTempSync(
     'witness-check-selftest-',
@@ -539,7 +590,11 @@ bool _selftest() {
       true,
     );
 
-    // 2) حمراءٌ واحدةٌ يسمّيها المتوقّعُ بالضبط - أخضر.
+    // 2) حمراءٌ واحدةٌ يسمّيها المتوقّعُ بالضبط - أخضر. ورسالتها
+    //    متعددةُ الأسطرِ وتتبعُها يحملُ إطارَ المُطابِقِ أولاً ثم
+    //    إطارَ ملفِ الاختبارِ - فيثبتُ الحالُ أنّ تعليقَ الحمراءِ
+    //    يحملُ الرسالةَ كاملةً بأسطرِها الجديدةِ مُهربةً بـ%0A والإطارَ
+    //    الذي يخصُّ ملفَ الاختبارِ لا الإطارَ الأول.
     final String matchedPath = write(
       'case2.ndjson',
       _ndjson(
@@ -547,17 +602,40 @@ bool _selftest() {
         testName: 'example fails',
         passes: false,
         doneSuccess: false,
+        errorMessage: 'Expected: <403>\n  Actual: <429>\n  Which: the status',
+        stackTrace:
+            '#0      matcher (package:matcher/inside.dart:9:1)\n'
+            '#1      main.<anonymous closure> '
+            '(file:///runner/pkg/test/example_test.dart:57:11)',
       ),
     );
-    final WitnessVerdict matched = _judge(_readReport(matchedPath), <String>{
+    final RunReport matchedReport = _readReport(matchedPath);
+    final WitnessVerdict matched = _judge(matchedReport, <String>{
       'test/example_test.dart | example fails',
     });
+    final RedTest matchedRed = matched.expectedAndRed.single;
+    final String matchedBody = _redAnnotationBody(matchedRed);
+    final String matchedEscaped = _escape(matchedBody);
+    final String? matchedFrame = _suiteFrame(matchedRed);
+    final bool multilineProof =
+        matchedBody.contains('\n') &&
+        matchedEscaped.contains('Expected: <403>%0A') &&
+        matchedEscaped.contains('%0A') &&
+        matchedEscaped.contains('Actual: <429>') &&
+        matchedEscaped.contains('Which: the status') &&
+        matchedFrame != null &&
+        matchedFrame.contains('test/example_test.dart') &&
+        !matchedFrame.contains('matcher');
     allOk &= _selftestCase(
       2,
-      'one red exactly as expected',
+      'one red exactly as expected, its annotation carrying the '
+      'multi-line message and the suite frame',
       matched.green,
       true,
+      detail:
+          'multiline+frame proof: $multilineProof, frame: ${matchedFrame ?? '-'}',
     );
+    if (!multilineProof) allOk = false;
 
     // 3) حمراءٌ بلا ملفٍ متوقّعٍ - أحمر.
     final WitnessVerdict bare = _judge(_readReport(matchedPath), null);
