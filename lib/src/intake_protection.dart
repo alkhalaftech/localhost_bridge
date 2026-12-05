@@ -1768,19 +1768,11 @@ class IntakeProtection {
   /// cache matters). No third case.
   static const _pairReplayWindowMs = 120_000;
 
-  /// Cap on replay-cache entries (pairingId + stamp + signature keys):
-  /// full means REFUSAL, never eviction - the newest proof reads
-  /// `replay_memory_full` (503) while every stored verdict stays
-  /// replayable inside its window. The cache ceiling is the worst case
-  /// for memory, never an open replay door - a stamp outside the skew
+  /// Cap on replay-cache entries (pairingId + stamp + signature keys): the
+  /// oldest inserted is evicted past it. The cache ceiling is the worst
+  /// case for memory, never an open replay door - a stamp outside the skew
   /// window refuses whatever its cache fate was.
   static const _maxPairReplayEntries = 4096;
-
-  /// The per-pairing share of the replay cache - under the global cap.
-  /// A pairing that fills its own share is refused alone (503 with a
-  /// Retry-After pointing at its oldest entry's expiry) while other
-  /// pairings keep proving untouched.
-  static const _maxPairReplayPerPairing = 1024;
 
   /// The wall-clock epoch both the stamp freshness check and the replay
   /// age read - ONE injectable wall clock, not two. The stamp check used
@@ -1793,90 +1785,11 @@ class IntakeProtection {
   int _wallEpochMs() =>
       _wallMs?.call() ?? DateTime.now().millisecondsSinceEpoch;
 
-  /// Sweeps expired replay entries on the unified wall clock and returns
-  /// the first-seen reading of the oldest surviving entry - null when
-  /// the cache is empty.
-  int? _sweepReplayAndOldest(int wallNow) {
-    int? oldest;
-    _pairReplay.removeWhere((_, seen) {
-      if (wallNow - seen > _pairReplayWindowMs) return true;
-      if (oldest == null || seen < oldest!) oldest = seen;
-      return false;
-    });
-    return oldest;
-  }
-
-  /// How full the replay share of one pairing id is.
-  int _pairReplayCountFor(String pairingId) {
-    final prefix = '$pairingId.';
-    var count = 0;
-    _pairReplay.forEach((key, _) {
-      if (key.startsWith(prefix)) count++;
-    });
-    return count;
-  }
-
-  /// The first-seen reading of the oldest surviving entry of one pairing
-  /// id - null when that pairing holds no entry.
-  int? _pairReplayOldestFor(String pairingId) {
-    final prefix = '$pairingId.';
-    int? oldest;
-    _pairReplay.forEach((key, seen) {
-      if (!key.startsWith(prefix)) return;
-      if (oldest == null || seen < oldest!) oldest = seen;
-    });
-    return oldest;
-  }
-
-  /// The capacity verdict for a fresh valid proof: null when the cache
-  /// has room (per-pairing share first, then the global cap), or the
-  /// refusal with an honest Retry-After pointing at the governing oldest
-  /// entry's expiry - the per-pairing refusal points at that pairing's
-  /// OWN oldest entry (never at another pairing's older one), the global
-  /// one at the cache-wide oldest.
-  _PairCheck? _replayCapacityCheck(String pairingId) {
-    final wallNow = _wallEpochMs();
-    _sweepReplayAndOldest(wallNow);
-    final shareFull =
-        _pairReplayCountFor(pairingId) >= _maxPairReplayPerPairing;
-    if (shareFull) {
-      final ownOldest = _pairReplayOldestFor(pairingId);
-      final remainingMs = ownOldest == null
-          ? _pairReplayWindowMs
-          : _pairReplayWindowMs - (wallNow - ownOldest);
-      return _PairCheck.bad(
-        'replay-memory-full',
-        memoryFull: true,
-        retryAfterMs: remainingMs < 1000 ? 1000 : remainingMs,
-      );
-    }
-    if (_pairReplay.length >= _maxPairReplayEntries) {
-      final oldest = _sweepReplayAndOldest(wallNow);
-      final remainingMs = oldest == null
-          ? _pairReplayWindowMs
-          : _pairReplayWindowMs - (wallNow - oldest);
-      return _PairCheck.bad(
-        'replay-memory-full',
-        memoryFull: true,
-        retryAfterMs: remainingMs < 1000 ? 1000 : remainingMs,
-      );
-    }
-    return null;
-  }
-
   /// The replay cache: `(pairingId.stamp.signature)` -> first-seen
   /// reading. The projection reads it (a pure read); settle records into
   /// it.
   final Map<String, int> _pairReplay = <String, int>{};
   int _nextPairReplaySweepMs = 0;
-
-  /// The race overflow of the replay cache: keys dropped by a concurrent
-  /// settle at the very last slot (capacity was checked at verification,
-  /// but the cache filled before the settle landed). The lookup reads it
-  /// exactly like the main cache - a raced proof refuses as a replay and
-  /// never executes twice - and its entries expire with the same window
-  /// without counting into any share or cap.
-  final Map<String, int> _pairReplayOverflow = <String, int>{};
 
   /// The proof's wire shape: `pairingId(16 hex).stamp(digits).signature
   /// (64 hex)` - everything else is malformed before any lookup.
@@ -1892,10 +1805,8 @@ class IntakeProtection {
   /// could agree on.
   static final RegExp _pairTokenHex = RegExp(r'^[0-9a-f]{64}$');
 
-  /// The outcome of one proof verification - the state it touches is the
-  /// maintenance sweep of the replay cache only (expired entries leave on
-  /// the unified wall clock); no verdict is recorded here. The internal
-  /// failure name travels the muted security line only.
+  /// The outcome of one proof verification - pure, no state touched. The
+  /// internal failure name travels the muted security line only.
   _PairCheck _verifyPairProof(
     String? raw,
     String? origin,
@@ -1939,16 +1850,8 @@ class IntakeProtection {
     // وتوقيعان مختلفان لاختلاف معرف الارتباط) لا يتصادمان — الطابع
     // وحده كان يرفض الثاني زورا بإعادة لم تحدث
     final replayKey = '$id.$stampText.$sigHex';
-    if (_pairReplay.containsKey(replayKey) ||
-        _pairReplayOverflow.containsKey(replayKey)) {
+    if (_pairReplay.containsKey(replayKey)) {
       return _PairCheck.bad('reused-stamp', replay: true);
-    }
-    // السعة قبل القبول: الامتلاء رفض لا طرد — حصة المعرف أولاً ثم
-    // السقف الكلي، وكل رفض يحمل Retry-After الصادق إلى انتهاء أقدم
-    // مدخل يحكمه
-    final capacity = _replayCapacityCheck(id);
-    if (capacity != null) {
-      return capacity;
     }
     // الرسالة الموقعة بنص التصميم الحرفي — الطريقة والمسار ومعرف
     // الارتباط تربط التوقيع بطلبه فيلا نقل توقيع صالح إلى أمر آخر،
@@ -2016,15 +1919,8 @@ class IntakeProtection {
   }
 
   /// Records a verified proof's stamp on settle - the projection's pure
-  /// read never writes here. Expired entries sweep on the unified wall
-  /// clock, and there is NO eviction: capacity was checked at verification
-  /// (a full cache refused the new proof outright), so this write has
-  /// room unless a concurrent settle filled the very last slot - that
-  /// narrow race records the dropped key in a small overflow set instead
-  /// of dropping it silently: the overflow answers the replay lookup, so
-  /// the raced proof still refuses as a replay and never executes twice
-  /// (overflow entries expire with the same window and never count into
-  /// any share or cap).
+  /// read never writes here. Expired entries sweep at most once a second,
+  /// and the cap evicts the oldest-inserted key.
   void _recordPairReplay(String replayKey) {
     final wallNow = _wallEpochMs();
     if (_pairReplay.isNotEmpty && wallNow >= _nextPairReplaySweepMs) {
@@ -2032,17 +1928,9 @@ class IntakeProtection {
       _pairReplay.removeWhere(
         (_, seen) => wallNow - seen > _pairReplayWindowMs,
       );
-      // والطاقم ينقضي بالنافذة ذاتها — حذفه لا يضر إن كان المفتاح قد
-      // انتقل إلى المخزن الرئيسي (الفحص يجده هناك)
-      _pairReplayOverflow.removeWhere(
-        (_, seen) => wallNow - seen > _pairReplayWindowMs,
-      );
     }
-    if (_pairReplay.length >= _maxPairReplayEntries) {
-      // سباق التحقق والتسوية عند آخر خانة: المفتاح المسقوط لا يضيع —
-      // إعادة إثباته تقرأه إعادةً ولا تنفذ ثانية
-      _pairReplayOverflow[replayKey] = wallNow;
-      return;
+    while (_pairReplay.length >= _maxPairReplayEntries) {
+      _pairReplay.remove(_pairReplay.keys.first);
     }
     _pairReplay[replayKey] = wallNow;
   }
@@ -2924,22 +2812,6 @@ class IntakeProtection {
               // التوقيع المُرجأ: القبول مشروط ببايتات الجسم — السياق
               // يُحمل على القرار فلا تسوية قبله
               if (proof.pendingBody) pairPrecheck = proof;
-            } else if (proof.memoryFull) {
-              // الامتلاء رفض سعة لا إخفاق: 503 بمهلة إعادة صادقة —
-              // ولا طابع إخفاق ولا سطر إثبات فاشل (لم يفشل توقيع)
-              rejection = IntakeRejection(
-                503,
-                'replay_memory_full',
-                'The replay memory is full of live entries - retry '
-                    'shortly',
-                retryAfterMs: proof.retryAfterMs,
-              );
-              accepted = null;
-              beyond
-                ..grantExisted = false
-                ..quotaLimit = 0
-                ..fireAsk = false
-                ..reportOnlyLine = null;
             } else if (proof.replay) {
               rejection = const IntakeRejection(
                 403,
@@ -3015,21 +2887,6 @@ class IntakeProtection {
           // التوقيع المُرجأ: القبول مشروط ببايتات الجسم — السياق
           // يُحمل على القرار فلا تسوية قبله
           if (proof.pendingBody) pairPrecheck = proof;
-        } else if (proof.memoryFull) {
-          // الامتلاء رفض سعة لا إخفاق: 503 بمهلة إعادة صادقة —
-          // ولا طابع إخفاق ولا سطر إثبات فاشل (لم يفشل توقيع)
-          rejection = IntakeRejection(
-            503,
-            'replay_memory_full',
-            'The replay memory is full of live entries - retry shortly',
-            retryAfterMs: proof.retryAfterMs,
-          );
-          accepted = null;
-          beyond
-            ..grantExisted = false
-            ..quotaLimit = 0
-            ..fireAsk = false
-            ..reportOnlyLine = null;
         } else if (proof.replay) {
           rejection = const IntakeRejection(
             403,
@@ -4271,8 +4128,6 @@ class _PairCheck {
   _PairCheck.ok(_PairedRecord this.record, String this.replayKey)
     : fail = null,
       replay = false,
-      memoryFull = false,
-      retryAfterMs = 0,
       sigHex = null,
       canonicalPrefix = null;
 
@@ -4287,32 +4142,18 @@ class _PairCheck {
     this.sigHex,
     this.canonicalPrefix,
   ) : fail = null,
-      replay = false,
-      memoryFull = false,
-      retryAfterMs = 0;
+      replay = false;
 
-  _PairCheck.bad(
-    String this.fail, {
-    this.replay = false,
-    this.memoryFull = false,
-    this.retryAfterMs = 0,
-  }) : record = null,
-       replayKey = null,
-       sigHex = null,
-       canonicalPrefix = null;
+  _PairCheck.bad(String this.fail, {this.replay = false})
+    : record = null,
+      replayKey = null,
+      sigHex = null,
+      canonicalPrefix = null;
 
   final _PairedRecord? record;
   final String? replayKey;
   final String? fail;
   final bool replay;
-
-  /// The refusal is a capacity refusal (`replay_memory_full`, 503) - not
-  /// a failed signature and not a replay; the retry hint travels with it.
-  final bool memoryFull;
-
-  /// The honest Retry-After hint of a capacity refusal - milliseconds to
-  /// the oldest entry's expiry (never less than one second).
-  final int retryAfterMs;
 
   /// The proof's signature hex on the pending variant - null otherwise.
   final String? sigHex;
