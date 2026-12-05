@@ -1,5 +1,27 @@
 ## 0.2.0
 
+- **Breaking (Behavior): accepted commands with a client correlation id are
+  deduplicated server-side** - by default the server now runs a dedup
+  ledger: an accepted command whose client sent a contract-valid
+  `X-Correlation-Id` is entered keyed by its derived dedup source and
+  that id, with a fingerprint over the request path and the exact body
+  bytes. A retry with the same id and fingerprint reads the stored reply
+  and executes nothing; the same id over a different fingerprint refuses
+  `409 correlation_id_reused`; a retry racing a still-running command
+  reads `409 duplicate_in_flight`; a reply over the 4 KiB storage bound
+  settles as a verdict alone and its retry reads `409 duplicate_settled`.
+  The ledger is bounded by eviction, not refusal: a source's share (256
+  entries) evicts its own oldest settled entry, the global cap (4,096)
+  evicts the oldest settled entry anywhere, and the stated cost is real -
+  a retry of a command whose entry was evicted executes it again (from
+  the same source after 256 newer commands, from other sources when other
+  sources fill the global cap). Entries live two minutes; the pairing
+  replay memory is a separate memory that refuses past its own cap
+  (`503 replay_memory_full`). Requests without a client id keep their
+  generated id and never enter the ledger, and the pairing channel's
+  signed envelope is untouched. Turn it off with
+  `BridgeConfig.commandDedup: false` to restore the previous wire letter
+  for letter. See MIGRATION-0.2.0.md.
 - **Breaking (Behavior): one sender can no longer monopolize the seats** -
   `BridgeConfig.maxSeatsPerOrigin` (default 4 of the 16) bounds the
   seats a single origin holds at once; requests without an `Origin`
@@ -356,6 +378,39 @@
   `TrustedCommand.admission` delivers that record to the host, and
   `intakeRejectionRegistry` is the single table behind every rejection
   code on the wire.
+- API: the dedup surface - `TrustedCommand.dedupSource` derives the
+  replay identity from the admission record (a paired proof names its
+  pairing id, a matched token names a 16-hex fingerprint of itself -
+  never the token, a trusted unix door names its socket, an
+  origin-admitted request names its normalized origin; a hand-built
+  command keeps its `source`), `BridgeConfig.commandDedup` arms or
+  disarms the server-side ledger (`true` by default; `false` restores
+  the previous wire letter for letter), and
+  `IntakeAdmission.awaitsBodyProof` reports that a record holds a
+  pairing proof whose signature half is still deferred - true before
+  settle for a record built with `proofBodySha256` null after the
+  pre-body checks cleared (staying true on a proven body), false after
+  settle and for every verdict that needs no body. `IntakeProtection`
+  also takes a `wallMs` clock: the pairing stamp freshness check and
+  the replay entry age read ONE wall clock, injectable so a test drives
+  clock jumps deterministically (the default stays the real wall
+  clock; the command-dedup ledger keeps its own monotonic clock - it
+  never compares a client stamp).
+- Security: the dedup ledger's five codes are registry rows - the
+  replay discipline answers `409 duplicate_in_flight` (a retry racing a
+  running command), `409 duplicate_settled` (the command ran and
+  settled; its reply was over the 4 KiB storage bound so only the
+  verdict is kept - it never runs twice), and `409
+  correlation_id_reused` (the same id arrived with a different request
+  fingerprint - nothing runs and the stored entry stays), the saturating
+  shares answer `503 ledger_full` (every entry in the source's 256
+  share still running - the cap never evicts) and `503
+  replay_memory_full` (the pairing replay memory is past its 4,096 cap
+  with no eviction and a 1,024-per-pairing share refusing that pairing
+  alone); `duplicate_in_flight` and `ledger_full` carry `Retry-After:
+  1`, the pairing replay refusal carries the time to its governing
+  oldest entry, and the flood never opens a replay window - a stamp
+  outside the skew window refuses whatever its cache fate was.
 - API: three public readers over the new facts -
   `IntakeProtection.pairingQualified(origin)` (the same qualification the
   pairing door reads: the list with its remembered always-allow consents,

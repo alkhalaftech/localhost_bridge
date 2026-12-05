@@ -515,6 +515,37 @@ through as raw command text by default — `BridgeConfig.rejectInvalidJson`
 (JSON-only mode) refuse those paths instead. Compressed payloads are
 delivered as-is — decompression is the host's responsibility, by design.
 
+### Command deduplication (on by default)
+
+By default the server deduplicates accepted commands that carry a
+client correlation id (`X-Correlation-Id` on HTTP, the `correlationId`
+field on the token channel): the accepted command is entered into the
+dedup ledger keyed by its derived source and that id, with a
+fingerprint over the request path and the exact body bytes.
+
+| Status | Code | The wire meaning |
+| --- | --- | --- |
+| 409 | `duplicate_in_flight` | The same command is still running — `Retry-After: 1`. |
+| 409 | `duplicate_settled` | It already ran and settled; its reply was over the 4 KiB storage bound, so only the verdict is stored. It will not run again. |
+| 409 | `correlation_id_reused` | The same id arrived with a different request fingerprint — nothing runs, and the stored entry stays. |
+| 503 | `ledger_full` | Every entry in that source's 256-command share is still running — `Retry-After: 1`. |
+| 503 | `replay_memory_full` | The pairing replay memory is past its 4,096 cap with a 1,024-per-pairing share — no eviction; the newest proof refuses. |
+
+The ledger evicts settled entries, never running ones: a source's
+share of 256 evicts its own oldest settled entry, and the global cap
+of 4,096 evicts the oldest settled entry anywhere. **The stated
+cost:** a retry of a command whose entry was evicted executes that
+command again - from the same source after 256 newer commands, from
+other sources when other sources fill the global cap. Entries live
+two minutes on the same wall clock that judges pairing-stamp
+freshness, and the pairing replay memory refuses past its own 4,096
+cap with a 1,024-per-pairing share the same way. A retry reads the
+stored reply - a command never runs twice while its entry lives.
+Requests without a client correlation id keep a generated id and
+never enter the ledger. Turn the whole ledger off with
+`BridgeConfig.commandDedup: false` - the wire returns to executing
+every accepted command, letter for letter. See MIGRATION-0.2.0.md.
+
 ## The host-to-page channels (streaming replies and the WebSocket)
 
 Both channels are off by default; the default wire is byte-identical to

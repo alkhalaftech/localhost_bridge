@@ -234,10 +234,6 @@ These are stated plainly so no host builds on a false assumption:
   non-browser clients through the browser paths re-opens this residual
   knowingly: in `allowAllHardened` mode such a client executes a hidden
   form or `no-cors` send silently (write-side; the reply stays unreadable).
-- **A blind retry after `504 handler_timeout`.** The timeout frees the
-  seat, but the handler may still complete in the background — a retried
-  command can double-execute. Callers must deduplicate on
-  `X-Correlation-Id` before retrying, not treat 504 as "not executed".
 - **A stuck handler under `noHandlerTimeout`.** The handler budget is
   on by default: `handlerTimeout` left at null selects
   `BridgeConfig.handlerTimeout` (30 s shipped), and a handler running
@@ -253,23 +249,16 @@ These are stated plainly so no host builds on a false assumption:
   name (e.g. a `tasklist` prefix match) is forgeable by any process that
   picks the same name. Identity needs a full path plus a digital
   signature check — a host responsibility, not a bridge one.
-- **Channel commands always carry a generated correlation id.** A
-  WebSocket cannot carry `X-Correlation-Id` headers, so the bridge
-  generates a fresh id for every command delivered over the channel.
-  Consequence: `idempotentCommand` — keyed by source and correlation id
-  — can never recognize a channel repeat; a page re-sending the same
-  command over the channel presents a new id every time and the ledger
-  replays nothing. Exactly-once over the channel needs the page's own
-  discipline; the ledger covers the HTTP path, where the page sends the
-  header itself.
-- **Originless token clients share one ledger source.** A command
-  without an `Origin` header carries the source marker `unknown-origin`,
-  and the dedup ledger keys on (source, correlation id). Two different
-  local programs sending tokens without an origin therefore share one
-  key space: the same correlation id from both makes one's registered
-  command or stored reply the other's duplicate verdict. Local CLI
-  clients should generate unique correlation ids — or send distinct
-  origins — whenever a dedup ledger is wired.
+- **The stated cost of ledger eviction.** The default dedup ledger
+  bounds itself by evicting settled entries, and an evicted entry cannot
+  answer a later retry: a retry of a command whose entry was evicted
+  executes that command again. From one source that happens only after
+  it sent 256 newer commands before retrying (the share evicts its own
+  oldest settled entry); from other sources it happens when other
+  sources fill the global cap and the eviction reaches into their
+  settled entries. Both bounds refuse (`503 ledger_full`) only while
+  every entry in the governing share is still running - the flood
+  cannot force the eviction of anything.
 
 ### Availability
 
@@ -452,12 +441,17 @@ its own side:
 5. **Keep a deduplication ledger keyed by the correlation id.** A 504
    frees the seat while the handler may still finish, so a blind retry
    can run the command twice; a ledger that registers before the work
-   and replays the stored reply makes the repeat harmless. The package
-   ships that ledger as surface - `DedupLedger` with `idempotentCommand`;
-   `example/idempotent_handler.dart` is the wiring demo.
-   A full ledger refuses new commands with `ledger_full` instead of
-   evicting a live entry - size its cap above your realistic command
-   rate.
+   and replays the stored reply makes the repeat harmless. The bridge
+   now does this itself by default: the server-side ledger registers
+   every accepted command that carried a contract-valid client
+   `X-Correlation-Id`, replays the stored reply, and refuses a same id
+   over a different request fingerprint. A host that turns it off
+   (`BridgeConfig.commandDedup: false`) or wants a policy of its own
+   wraps `onCommand` with the package's `DedupLedger` /
+   `idempotentCommand` helper (`example/idempotent_handler.dart` is the
+   wiring demo); that helper refuses a full ledger with `ledger_full`
+   instead of evicting a live entry - size its cap above your realistic
+   command rate.
 
 ## Attack → control → witness
 
@@ -482,14 +476,14 @@ on the roadmap. The names are the tests' real names.
 | A captured proof pointed at a different body (the body swapped under valid signature facts) | The canonical string's final line is the SHA-256 of the exact body bytes; HTTP proofs verify after the body is read; a failed verification leaves no trace - no replay stamp, no quota seat; the paired channel signs every command over its own bytes in the `{"pairing", "correlationId", "body"}` envelope, each message passing its own admission-and-settle step | `the same proof with a body differing by one byte is refused` · `the original body is accepted` · `a body-bound proof verifies on the mounted door` · `a body-bound proof verifies on the host feed` · `a forged body signature leaves no trace: no replay stamp and no quota seat` · `a channel command signed over other bytes is refused and the channel stays open` · `a captured channel command replayed is refused pair_signature_replay` · `a channel command without a proof is refused token_required and the channel stays open` (`pairing_body_binding_test`) |
 | A page probing the pairing door's answers (CORS read of the verdict) | The door echoes `Access-Control-Allow-Origin` for an origin `pairingQualified` admits alone; an unqualified origin reads no echo on `POST /pair` or on its preflight, so the browser blocks the verdict | `POST /pair from an unqualified origin carries no Access-Control-Allow-Origin` · `OPTIONS /pair from an unqualified origin carries no Access-Control-Allow-Origin` · `POST /pair from a qualified origin echoes its origin` · `OPTIONS /pair from a qualified origin echoes its origin` (`pair_cors_test`) |
 | A permissive parent directory around the unix socket | The bridge creates its own private 0700 subdirectory inside the named parent (verified by reading the actual mode), binds `bridge.sock` at 0600 inside it, and refuses a group/other-writable parent unless it carries the sticky bit (S_ISVTX); the created directory is removed at `stop`, `pause`, and a failed bind | `the socket directory is 0700 after start` · `nothing remains after stop` · `a 0777 parent without the sticky bit is refused` · `a 1777 parent is accepted` · `a 0700 parent is accepted` · `a missing parent or a regular file is refused` · `unixSocketPath reads the live socket path while listening and null after stop` (`unix_socket_dir_test`) |
-| Stolen pairing credential replayed (a captured signature resent) | One-minute stamp-skew window plus a capped replay cache (4,096 entries, 120 s, oldest evicted) keyed on the full proof → the same proof never proves twice: `403 pair_signature_replay`; outside the skew refuses the same way, so a cache flood opens no replay window - and two different commands signed within the same millisecond never collide | `a replayed signature is refused pair_signature_replay: the same proof never proves twice` · `two different proofs stamped at the same millisecond both pass…` · `a stale signature (outside the skew window) is refused as a replay…` · `the replay cache is capped at 4,096 entries: a stamp flood never opens a replay window` (`pairing_signature_test`) · the browser reads the refusal: `the paired page pairs with the displayed code…` (`browser_lab_test`) |
+| Stolen pairing credential replayed (a captured signature resent) | One-minute stamp-skew window plus a bounded replay memory keyed on the full proof: 4,096 entries with a 1,024-per-pairing share, 120 s on the same wall clock that judges stamp freshness, and NO eviction - a full memory refuses the newest proof `503 replay_memory_full` (with a Retry-After hint) while every stored verdict keeps replaying → the same proof never proves twice: `403 pair_signature_replay`; outside the skew refuses the same way, so a cache flood opens no replay window - and two different commands signed within the same millisecond never collide | `a replayed signature is refused pair_signature_replay: the same proof never proves twice` · `two different proofs stamped at the same millisecond both pass…` · `a stale signature (outside the skew window) is refused as a replay…` · `the replay cache is capped at 4,096 entries: a stamp flood never opens a replay window` (`pairing_signature_test`) · the browser reads the refusal: `the paired page pairs with the displayed code…` (`browser_lab_test`) |
 | Forged origin under the origin+token requirement (a local program presenting a listed origin) | `OriginPolicy.requireOriginWithToken` makes the token a requirement on the qualified origin; a paired origin cannot be transplanted (the signature binds the origin) and an unqualified origin never learns whether its token was valid | `requireOriginWithToken: a qualified origin without the token is refused token_required` · `requireOriginWithToken: the correct token from another origin is refused by the origin rejection alone - no token oracle for unqualified origins` (`origin_token_policy_test`) · `a signature keyed by another origin token is refused by the origin rejection…` (`pairing_signature_test`) · the browser and the forged-origin wire send in `the paired page pairs with the displayed code…` (`browser_lab_test`) |
 | Guessable or short configured token | The generator shape alone at `update()` (exactly 64 lowercase hex characters) above the standing character-diversity floor, saved tokens of any other shape keep loading with a rotation warning, empty token disables the layer | the `token refusal at set time: configuration error, inert at boot` group with `update() throws for a token outside the generator shape instead of warning` · `the shape error names the length, never the token itself` (`intake_protection_test`) · `update() throws for human-shaped tokens that passed the old bounds: 32, 43, and 64 characters` · `the shape error names generateBridgeToken, never the token itself` · `updateFromSaved loads a saved human-shaped token with a rotation warning and never throws` · `a saved generator-shaped token loads silently` (`token_shape_test`) · `empty configured token: the header layer is fully disabled` (`priority_contract_test`) |
 | JSON amplification (small body, huge parse) | Structural-element and depth count before decode, `413 payload_too_complex` | `a 1MiB body of empty JSON elements is rejected with 413 payload_too_complex before parsing` · `braces and commas inside JSON strings are not counted as elements` (`intake_limits_test`) · `json amplification: 16 concurrent 1MiB bodies of empty objects stay under a declared ceiling` (`resources_test`) · `a real nested 1MB body over the live wire leaves the server alive` (`wire_contract_test`) · `deep nesting under the element cap is refused before decode` (`intake_health_test`) |
 | Body flood / memory growth | Byte cap with early refusal, bounded buffers | `300 consecutive 413 rejections: RSS stays stable` (`hardened_open_test`) · `body resources: 15 chunked rejections over the cap plus 15 accepts at the cap — RSS never escapes` (`resources_test`) |
 | Seat starvation by early rejections | Every pre-body rejection replies and cuts, draining in a background that holds no seat | `sixteen early-rejected connections with an unfinished body cannot starve the next legitimate request` · `every attacker connection is closed after the request timeout with margin, and the next request is served` (`early_reject_cut_test`) · `above the concurrent request cap: 503 comes immediately without waiting` (`intake_limits_test`) |
 | Stuck handler pinning seats | The default handler budget (30 s) frees the seat with a reconcilable 504; only under `noHandlerTimeout` does the handler hold its seat - the documented hold | `the noHandlerTimeout constant lets a handler run past the request timeout and answer 200 - the total deadline never reaches the handler phase` · `a handler budget longer than the request timeout answers 504 at its own deadline and counts the handler as an orphan` · `sixteen handlers under the noHandlerTimeout constant hold their seats past the request timeout - the seventeenth request is refused 503 server_busy` (`handler_deadline_contract_test`) · `handler exceeds handlerTimeout: 504 handler_timeout, seat freed, late ignored` · `orphan handlers count against the live-work budget: the 17th request is refused before any new handler` (`intake_health_test`) |
-| Replay after `504 handler_timeout` | Reconcile on `X-Correlation-Id`; the reference ledger registers before the work runs | `the same command twice: the second send after an artificial 504 replays the stored reply and the work ran once` · `a duplicate racing the first execution is refused while it runs, then replayed once the first settles` · `a flood of fresh ids cannot evict a running command: the repeat sees duplicate_in_flight and the work stays one execution` (`idempotent_handler_test`) |
+| Replay after `504 handler_timeout` | The default server-side ledger registers the accepted command before the work runs and replays its stored verdict; the reference `DedupLedger`/`idempotentCommand` helper stays for hosts that opt out | `the same command twice: the second send after an artificial 504 replays the stored reply and the work ran once` · `a duplicate racing the first execution is refused while it runs, then replayed once the first settles` · `a flood of fresh ids cannot evict a running command: the repeat sees duplicate_in_flight and the work stays one execution` (`idempotent_handler_test`) |
 | Log-line injection via control characters or oversized origins | Sanitize and truncate to 200 characters before any log or measurement context | `logged Origin is stripped of control characters and capped` (`intake_protection_test`) · `strips control characters (BEL, ESC) before it truncates` · `caps a 1,024-character value at exactly 200 characters` · `an Origin carrying BEL and ESC control characters is refused 400 origin_malformed before any measurement context captures it` (`origin_telemetry_sanitized_test`) · `no rejection line and no telemetry context carries an Origin longer than the cap` (`origin_cap_test`) |
 | Raw disclosure through telemetry contexts | Sanitized origin only; correlation id replaced, only its length logged | `a long well-formed Origin reaches the measurement context truncated to exactly 200 characters` · `an ordinary short Origin reaches the measurement context exactly as sent` (`origin_telemetry_sanitized_test`) · `correlation id: valid is honored — invalid replaced, only its length logged` (`priority_contract_test`) · `the seam carries level, category, error, stack, and context without loss` (`telemetry_seam_test`) |
 | Parser destruction (`Content-Length` + `Transfer-Encoding`, lying chunk sizes) | Parser errors answer `400 bad_request` and cut the connection | `a request carrying Content-Length together with Transfer-Encoding answers 400 bad_request with the handler, the security counter, and the crash log untouched` · `an invalid chunk-size line mid-body is answered 400 bad_request the same way` · `the next request on a fresh connection is served after a parser-error reject` (`parser_error_test`) |

@@ -12,6 +12,59 @@ tokenless, and read `429 token_locked` everywhere else - while 0.2.0
 compares first and the correct token crosses immediately whatever the
 window.
 
+## Accepted commands with a client correlation id are deduplicated server-side
+
+**What was:** every accepted command executed on arrival. A retried
+command - a lost reply, a page resending - ran again, and nothing on
+the wire distinguished a retry from a fresh command.
+
+**What is now:** the server runs a dedup ledger by default. An accepted
+command whose client sent a contract-valid `X-Correlation-Id` is
+entered keyed by the command's derived dedup source and that id, with a
+fingerprint over the request path and the exact body bytes. A retry
+with the same id and fingerprint reads the stored reply and executes
+nothing; a retry racing a still-running command reads `409
+duplicate_in_flight` with `Retry-After: 1`; the same id over a
+different fingerprint (a different path or one body byte changed)
+refuses `409 correlation_id_reused` and leaves the stored entry
+untouched; a reply over the 4 KiB storage bound settles as a verdict
+alone and its retry reads `409 duplicate_settled` - the command never
+runs twice in any of these cases. `Retry-After` comes from the ledger
+itself: one second for `duplicate_in_flight` and for the capacity
+refusals, and - for the pairing replay memory - the time to the
+governing oldest entry's expiry.
+
+**The stated cost of eviction, plainly:** entries live two minutes.
+When a source's share fills (256 entries), its own oldest settled entry
+is evicted to make room - so a retry of that evicted command executes
+it again; from one source that happens only after it sent 256 newer
+commands before retrying. When the global cap fills (4,096 entries),
+the oldest settled entry anywhere is evicted - so retries of other
+sources' old commands can execute again when many sources fill the cap.
+Both bounds refuse (`503 ledger_full`) only while every entry in the
+governing share is still running.
+
+**What you change in your code:** usually nothing - retries become
+harmless reads of the stored reply. A workflow that intentionally
+re-runs the same command under the same correlation id (for example
+"send the same command text twice and get two executions") must now
+either send distinct ids per execution or opt out. To restore the
+previous behavior letter for letter:
+
+```dart
+final srv = LocalIntakeServer(
+  // the dedup ledger is off - every accepted command executes on arrival
+  config: const BridgeConfig(commandDedup: false),
+  ...
+);
+```
+
+Requests without a client id keep their generated id and never enter
+the ledger, the pairing channel's signed envelope is untouched, and the
+host-side `DedupLedger`/`idempotentCommand` helper stays exactly as it
+was - a host that disabled the ledger can still wrap `onCommand` with
+it.
+
 ## One sender can no longer monopolize the seats
 
 **What was:** 0.1.x let one origin hold all sixteen concurrency seats:

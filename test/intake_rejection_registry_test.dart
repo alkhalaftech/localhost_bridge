@@ -1102,6 +1102,210 @@ List<_Scenario> _scenarios() {
     },
   ));
 
+  // 409 - the server-side dedup ledger: a retry racing a running command
+  // (a pinned handler) reads the race refusal
+  cases.add((
+    code: 'duplicate_in_flight',
+    preBody: false,
+    run: () async {
+      final firstStarted = Completer<void>();
+      final gate = Completer<CommandOutcome>();
+      final srv = await _listen(
+        _server(
+          pr: _allowlist(),
+          onCommand: (cmd) async {
+            if (!firstStarted.isCompleted) {
+              firstStarted.complete();
+              return gate.future;
+            }
+            return const CommandOutcome(ok: true);
+          },
+        ),
+      );
+      final first = await _Link.openFull(
+        srv.port,
+        _head(srv.port, origin: 'https://portal.example', cid: 'flight', cl: 9),
+        utf8.encode('["CMD"]\r\n'),
+      );
+      // حاجز حتمي: الأول داخل المعالج (معلق) قبل وصول التكرار
+      await firstStarted.future;
+      final second = await _Link.openFull(
+        srv.port,
+        _head(srv.port, origin: 'https://portal.example', cid: 'flight', cl: 9),
+        utf8.encode('["CMD"]\r\n'),
+      );
+      return _Walk(srv, second, () async {
+        if (!gate.isCompleted) gate.complete(const CommandOutcome(ok: true));
+        await first.readReply();
+      }, preBody: false);
+    },
+  ));
+
+  // 409 - a reply over the 4 KiB storage bound: the verdict alone is
+  // stored, and the retry reads duplicate_settled (no second execution)
+  cases.add((
+    code: 'duplicate_settled',
+    preBody: false,
+    run: () async {
+      final srv = await _listen(
+        _server(
+          pr: _allowlist(),
+          onCommand: (cmd) async => CommandOutcome(ok: true, data: 'y' * 5120),
+        ),
+      );
+      final first = await _Link.openFull(
+        srv.port,
+        _head(srv.port, origin: 'https://portal.example', cid: 'big', cl: 9),
+        utf8.encode('["CMD"]\r\n'),
+      );
+      await first.readReply();
+      final second = await _Link.openFull(
+        srv.port,
+        _head(srv.port, origin: 'https://portal.example', cid: 'big', cl: 9),
+        utf8.encode('["CMD"]\r\n'),
+      );
+      return _Walk(srv, second, () async {}, preBody: false);
+    },
+  ));
+
+  // 409 - the same correlation id over a different request fingerprint
+  cases.add((
+    code: 'correlation_id_reused',
+    preBody: false,
+    run: () async {
+      final srv = await _listen(_server(pr: _allowlist()));
+      final first = await _Link.openFull(
+        srv.port,
+        _head(srv.port, origin: 'https://portal.example', cid: 'reuse', cl: 9),
+        utf8.encode('["CMD"]\r\n'),
+      );
+      await first.readReply();
+      final second = await _Link.openFull(
+        srv.port,
+        _head(srv.port, origin: 'https://portal.example', cid: 'reuse', cl: 9),
+        utf8.encode('["OTHER"]\r\n'),
+      );
+      return _Walk(srv, second, () async {}, preBody: false);
+    },
+  ));
+
+  // 503 - the source share pinned by running entries: the flood refuses
+  // and no settled entry is ever evicted
+  cases.add((
+    code: 'ledger_full',
+    preBody: false,
+    run: () async {
+      final gates = List.generate(256, (_) => Completer<CommandOutcome>());
+      var served = 0;
+      final srv = await _listen(
+        _server(
+          pr: _allowlist(),
+          config: const BridgeConfig(
+            maxConcurrentRequests: 320,
+            maxSeatsPerOrigin: 320,
+          ),
+          onCommand: (cmd) async {
+            final slot = served++;
+            if (slot < gates.length) return gates[slot].future;
+            return const CommandOutcome(ok: true);
+          },
+        ),
+      );
+      final pinned = <_Link>[];
+      for (var i = 0; i < 256; i++) {
+        pinned.add(
+          await _Link.openFull(
+            srv.port,
+            _head(
+              srv.port,
+              origin: 'https://portal.example',
+              cid: 'pin$i',
+              cl: 9,
+            ),
+            utf8.encode('["CMD"]\r\n'),
+          ),
+        );
+      }
+      final overflow = await _Link.openFull(
+        srv.port,
+        _head(
+          srv.port,
+          origin: 'https://portal.example',
+          cid: 'overflow',
+          cl: 9,
+        ),
+        utf8.encode('["CMD"]\r\n'),
+      );
+      return _Walk(srv, overflow, () async {
+        for (final gate in gates) {
+          if (!gate.isCompleted) gate.complete(const CommandOutcome(ok: true));
+        }
+        for (final link in pinned) {
+          await link.waitDead(limit: const Duration(seconds: 3));
+        }
+      }, preBody: false);
+    },
+  ));
+
+  // 503 - the pairing replay memory past its cap: the newest proof
+  // refuses (four paired origins fill the four 1,024 shares)
+  cases.add((
+    code: 'replay_memory_full',
+    preBody: false,
+    run: () async {
+      final protection = IntakeProtection(telemetry: _Rec())
+        ..update(
+          policy: OriginPolicy(
+            allowed: ['https://portal.example'],
+            requireOriginWithToken: true,
+            listedPerOriginPerMinute: 0,
+          ),
+          token: generateBridgeToken(),
+        )
+        ..enablePairing(onPairingRequest: (request) => true);
+      final srv = await _listen(_server(pr: protection));
+      final members = <(String, String)>[];
+      for (var i = 0; i < 4; i++) {
+        final offer = protection.startPairing();
+        final out = await protection.pair(
+          origin: 'https://portal.example',
+          code: offer.code,
+        );
+        members.add((out.token!, out.pairingId!));
+      }
+      final base = DateTime.now().millisecondsSinceEpoch;
+      _Link? last;
+      for (var i = 0; i < 4097; i++) {
+        final (token, pairingId) = members[i % members.length];
+        final stamp = base + i;
+        final cid = 'c$i';
+        final bodySha = hexEncode(sha256(utf8.encode('["CMD"]\r\n')));
+        final canonical = 'v1\n$pairingId\n$stamp\nPOST\n/\n$cid\n$bodySha';
+        final keyBytes = [
+          for (var j = 0; j + 1 < token.length; j += 2)
+            int.parse(token.substring(j, j + 2), radix: 16),
+        ];
+        final signature = hexEncode(
+          hmacSha256(keyBytes, utf8.encode(canonical)),
+        );
+        final proof = '$pairingId.$stamp.$signature';
+        last = await _Link.openFull(
+          srv.port,
+          _head(
+            srv.port,
+            origin: 'https://portal.example',
+            cid: cid,
+            cl: 9,
+            extraHeaders: 'X-Bridge-Pairing: $proof\r\n',
+          ),
+          utf8.encode('["CMD"]\r\n'),
+        );
+        await last.readReply();
+      }
+      return _Walk(srv, last!, () async {}, preBody: false);
+    },
+  ));
+
   return cases;
 }
 
