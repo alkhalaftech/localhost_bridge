@@ -377,7 +377,8 @@ void main() {
       proof: second,
       correlationId: 'bind-good-2',
     );
-    expect(secondStatus, 403);
+    // الرمز القائم للحصة المدرجة من السجل: 429 مع بقايا النافذة لا 403
+    expect(secondStatus, 429);
     expect(
       secondText,
       contains('"error":"origin_rate_limited"'),
