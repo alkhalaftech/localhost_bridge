@@ -139,18 +139,9 @@ class TrustedCommand {
   /// holds no facts to derive from, so this getter returns [source]
   /// itself.
   String get dedupSource {
-    // ترتيب القوة: هوية الاقتران أخص من الباب، والباب الموثوق (مقبس
-    // المالك) أخص من التوكن المشترك، والتوكن أخص من الأصل القابل
-    // للتزييف — والأصل المطبّع آخر الحقائق قبل العودة إلى source
-    if (identical(admission, IntakeAdmission.unrecorded)) return source;
-    final pairing = admission.pairingId;
-    if (pairing != null) return 'pairing:$pairing';
-    final socket = admission.socketName;
-    if (socket != null) return 'unix:$socket';
-    final fingerprint = admission.tokenFingerprint;
-    if (fingerprint != null) return 'token:$fingerprint';
-    final origin = admission.normalizedOrigin;
-    if (origin != null) return 'origin:$origin';
+    // فرع الشاهد الأحمر: الاشتقاق من سجل القبول مسقوط كله عمداً —
+    // القيمة المعادة هي source حرفاً من كل الأبواب، فينقلب حكم شهود
+    // الاشتقاق لا واجهة الgetter ولا توثيقها
     return source;
   }
 
