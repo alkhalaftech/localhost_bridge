@@ -316,7 +316,7 @@ void main() {
     test('determinism is correctness: decisions unchanged after rebuild', () {
       final g = stressed();
       // 700 بصمة × 5 جولات: كل بصمة ترى 4 تكرارات سابقة ضمن النافذة
-      // (أختام متباعدة 700ms داخل نافذة 60s) — الجولة الخامسة لكل بصمة
+      // (أختام متباعدة 700ms داخل نافذة 60s) — والخامس لكل بصمة
       // تتجاوز maxDupPerMinute=3 فتراجَع
       var reviews = 0;
       for (var i = 0; i < 700 * 5; i++) {
