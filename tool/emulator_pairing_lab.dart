@@ -63,6 +63,30 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       .map(b => b.toString(16).padStart(2, '0')).join('');
   return pairingId + '.' + stamp + '.' + sigHex;
 }
+
+// التحقق بWebCrypto بمشتق مفتاح الإثبات نفسه (البايتات المفكوكة):
+// الرد بنص r1 (المعرف ومعرف الارتباط والحالة وSHA-256 بايتات الجسم)
+// — ردٌ بلا توقيع صحيح فشلٌ لا نتيجة، ورفضٌ غير موقَّع لا يُبنى
+// عليه قرار
+async function verifyReplySig(tokenHex, sigValue, pairingId, correlationId, status, bodyText) {
+  const dot = sigValue.indexOf('.');
+  if (dot <= 0) return false;
+  if (sigValue.slice(0, dot) !== pairingId) return false;
+  const sigBytes = new Uint8Array(
+      sigValue.slice(dot + 1).match(/.{2}/g).map(h => parseInt(h, 16)));
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(bodyText));
+  const canonical = 'r1\\n' + pairingId + '\\n' + correlationId + '\\n' +
+                    status + '\\n' +
+                    Array.from(new Uint8Array(bodyDigest))
+                        .map(b => b.toString(16).padStart(2, '0')).join('');
+  const keyBytes = new Uint8Array(
+      tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+  return crypto.subtle.verify(
+      'HMAC', key, sigBytes, new TextEncoder().encode(canonical));
+}
 // PAGE-PROOF-END
 
 (async () => {
@@ -107,9 +131,19 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
                   'X-Correlation-Id': 'emu-paired-1'},
         body: '["EMULATOR-WITNESS"]',
       });
-      const signedBody = await signed.json().catch(() => null);
+      const signedText = await signed.clone().text();
+      let signedBody = null;
+      try { signedBody = JSON.parse(signedText); } catch (e) {}
       mark('EMU-PAIRED:' + signed.status + ':' +
            (signedBody && signedBody.ok === true ? 'true' : 'false'));
+      // تحقق توقيع الرد بمشتق مفتاح الإثبات نفسه: رد بلا توقيع
+      // صحيح فشلٌ لا نتيجة
+      const sigHeader = signed.headers.get('x-bridge-signature');
+      const sigVerified = sigHeader
+          ? await verifyReplySig(pairBody.token, sigHeader,
+              pairBody.pairingId, 'emu-paired-1', signed.status, signedText)
+          : false;
+      mark('EMU-PAIRED-SIG:' + (sigVerified ? 'ok' : 'failure'));
       const replay = await fetch(BRIDGE, {
         method: 'POST',
         headers: {'Content-Type': 'application/json',
@@ -129,6 +163,8 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       const bareBody = await bare.json().catch(() => null);
       mark('EMU-BARE:' + bare.status + ':' +
            (bareBody && bareBody.error ? bareBody.error : 'no-error'));
+      // الرفض غير الموقَّع (قبل تحقق الإثبات) لا يُبنى عليه قرار
+      mark('EMU-REJECT-UNSIGNED:no-decision');
     } else {
       mark('EMU-PAIRING:' + pairRes.status + ':' +
            (pairBody && pairBody.error ? pairBody.error : 'unreadable'));

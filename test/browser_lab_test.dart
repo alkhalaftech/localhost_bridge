@@ -25,6 +25,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:localhost_bridge/localhost_bridge.dart';
+import 'package:localhost_bridge/src/digest.dart'
+    show hexEncode, hexToBytes, hmacSha256, sha256;
 import 'package:test/test.dart';
 
 import 'support/tls_cert.dart' show captureClientHello;
@@ -349,6 +351,30 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       .map(b => b.toString(16).padStart(2, '0')).join('');
   return pairingId + '.' + stamp + '.' + sigHex;
 }
+
+// التحقق بWebCrypto بمشتق مفتاح الإثبات نفسه (البايتات المفكوكة):
+// الرد بنص r1 (المعرف ومعرف الارتباط والحالة وSHA-256 بايتات الجسم)
+// — ردٌ بلا توقيع صحيح فشلٌ لا نتيجة، ورفضٌ غير موقَّع لا يُبنى
+// عليه قرار
+async function verifyReplySig(tokenHex, sigValue, pairingId, correlationId, status, bodyText) {
+  const dot = sigValue.indexOf('.');
+  if (dot <= 0) return false;
+  if (sigValue.slice(0, dot) !== pairingId) return false;
+  const sigBytes = new Uint8Array(
+      sigValue.slice(dot + 1).match(/.{2}/g).map(h => parseInt(h, 16)));
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(bodyText));
+  const canonical = 'r1\\n' + pairingId + '\\n' + correlationId + '\\n' +
+                    status + '\\n' +
+                    Array.from(new Uint8Array(bodyDigest))
+                        .map(b => b.toString(16).padStart(2, '0')).join('');
+  const keyBytes = new Uint8Array(
+      tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+  return crypto.subtle.verify(
+      'HMAC', key, sigBytes, new TextEncoder().encode(canonical));
+}
 // PAGE-PROOF-END
 
 (async () => {
@@ -467,9 +493,20 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
               'X-Bridge-Pairing': proof,
               'X-Correlation-Id': 'lab-paired-1',
             });
-            const signedBody = await signed.json().catch(() => null);
+            const signedText = await signed.clone().text();
+            let signedBody = null;
+            try { signedBody = JSON.parse(signedText); } catch (e) {}
             mark('LAB-PAIRED:' + signed.status + ':' +
                  (signedBody && signedBody.ok === true ? 'true' : 'false'));
+            // تحقق توقيع الرد بمشتق مفتاح الإثبات نفسه: رد بلا توقيع
+            // صحيح فشلٌ لا نتيجة
+            const sigHeader = signed.headers.get('x-bridge-signature');
+            const sigVerified = sigHeader
+                ? await verifyReplySig(pairBody.token, sigHeader,
+                    pairBody.pairingId, 'lab-paired-1', signed.status,
+                    signedText)
+                : false;
+            mark('LAB-PAIRED-SIG:' + (sigVerified ? 'ok' : 'failure'));
           } catch (browserError) {
             if (browserError && browserError.name === 'AbortError') {
               mark('LAB-PAIRED:FETCH-ABORTED:' + FETCH_LIMIT_MS + 'ms');
@@ -503,11 +540,38 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
             const bareBody = await bare.json().catch(() => null);
             mark('LAB-STRICT-BARE:' + bare.status + ':' +
                  (bareBody && bareBody.error ? bareBody.error : 'no-error'));
+            // الرفض غير الموقَّع (قبل تحقق الإثبات) لا يُبنى عليه قرار
+            mark('LAB-REJECT-UNSIGNED:no-decision');
           } catch (browserError) {
             if (browserError && browserError.name === 'AbortError') {
               mark('LAB-STRICT-BARE:FETCH-ABORTED:' + FETCH_LIMIT_MS + 'ms');
             } else {
               mark('LAB-STRICT-BARE:BLOCKED-NO-VERDICT');
+            }
+          }
+          // الرد المزوّر من خادم منتحل: 200 بتوقيع مزوّر — الصفحة
+          // تتحقق فتفشل ولا تبني على الرد قراراً
+          try {
+            const forged = await boundedFetch('/forged-reply?pid=' +
+                encodeURIComponent(pairBody.pairingId), {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: '["BROWSER-LAB"]',
+            });
+            const forgedText = await forged.text();
+            const forgedSig = forged.headers.get('x-bridge-signature');
+            const forgedVerified = forgedSig
+                ? await verifyReplySig(pairBody.token, forgedSig,
+                    pairBody.pairingId, 'lab-forged-1', forged.status,
+                    forgedText)
+                : false;
+            mark('LAB-FORGED-REPLY:' +
+                 (forgedVerified ? 'verified' : 'failure-no-decision'));
+          } catch (browserError) {
+            if (browserError && browserError.name === 'AbortError') {
+              mark('LAB-FORGED-REPLY:FETCH-ABORTED:' + FETCH_LIMIT_MS + 'ms');
+            } else {
+              mark('LAB-FORGED-REPLY:THREW');
             }
           }
         }
@@ -1046,6 +1110,19 @@ void main() {
         await request.response.close();
         return;
       }
+      if (request.uri.path == '/forged-reply') {
+        // خادم منتحل: رد 200 بتوقيع مزوّر (معرف حقيقي من طلب الصفحة
+        // وتوقيع أصفار) — الصفحة تتحقق فتفشل ولا تبني على الرد قراراً
+        final forgedPid = request.uri.queryParameters['pid'] ?? '';
+        request.response.headers.set(
+          'X-Bridge-Signature',
+          '$forgedPid.${'0' * 64}',
+        );
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"ok":true,"data":{"forged":true}}');
+        await request.response.close();
+        return;
+      }
       if (request.uri.path != '/') {
         request.response.statusCode = HttpStatus.notFound;
         await request.response.close();
@@ -1416,6 +1493,15 @@ void main() {
             'the same page without its proof reads the honest strict '
             'refusal and retries from it',
       );
+      // الرد المزوّر من خادم منتحل (نفس أصل الصفحة): 200 بتوقيع مزوّر —
+      // الصفحة تتحقق بWebCrypto فتفشل ولا تبني على الرد قراراً
+      expect(
+        dom,
+        contains('LAB-FORGED-REPLY:failure-no-decision\n'),
+        reason:
+            'a forged reply from an impersonating server fails signature '
+            'verification and the page builds no decision on it',
+      );
       // السلك من طرف الاختبار: برنامج محلي مكتوب يدوياً بالأصل المدرج
       // وبلا توكن — الرفض الصادق نفسه لا القبول
       final (forgedStatus, forgedBody, forgedHeaders) = await _send(
@@ -1484,6 +1570,7 @@ void main() {
       // تُكتب بعد بناء جسم التقرير — حضورها في الـDOM لا في المجمع
       expect(marks, contains('LAB-PAIRED-REPLAY:403:pair_signature_replay'));
       expect(marks, contains('LAB-STRICT-BARE:403:token_required'));
+      expect(marks, contains('LAB-FORGED-REPLY:failure-no-decision'));
     },
   );
 
@@ -1535,6 +1622,29 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       .map(b => b.toString(16).padStart(2, '0')).join('');
   return pairingId + '.' + stamp + '.' + sigHex;
 }
+
+// التحقق بWebCrypto بمشتق مفتاح الإثبات نفسه (البايتات المفكوكة):
+// إطار رد القناة يحمل حقل التوقيع فوق بايتات الإطار بغيره — ردٌ
+// بلا توقيع صحيح فشلٌ لا نتيجة
+async function verifyReplySig(tokenHex, sigValue, pairingId, correlationId, status, bodyText) {
+  const dot = sigValue.indexOf('.');
+  if (dot <= 0) return false;
+  if (sigValue.slice(0, dot) !== pairingId) return false;
+  const sigBytes = new Uint8Array(
+      sigValue.slice(dot + 1).match(/.{2}/g).map(h => parseInt(h, 16)));
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(bodyText));
+  const canonical = 'r1\\n' + pairingId + '\\n' + correlationId + '\\n' +
+                    status + '\\n' +
+                    Array.from(new Uint8Array(bodyDigest))
+                        .map(b => b.toString(16).padStart(2, '0')).join('');
+  const keyBytes = new Uint8Array(
+      tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+  return crypto.subtle.verify(
+      'HMAC', key, sigBytes, new TextEncoder().encode(canonical));
+}
 // PAGE-PROOF-END
 
 (async () => {
@@ -1578,6 +1688,19 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
     mark('LAB-WSPAIR:PAIR-UNRESOLVED:' + (pairRes ? pairRes.status : 'none'));
     return;
   }
+  // تحقق إطار رد القناة: حقل التوقيع فوق بايتات الإطار بغيره (نص r1
+  // بالحالة 200) — رد بلا توقيع صحيح فشلٌ لا نتيجة
+  const verifyChannelReply = async (raw, correlationId) => {
+    try {
+      const frame = JSON.parse(raw);
+      const sig = frame.signature;
+      if (!sig) return false;
+      const stripped = Object.assign({}, frame);
+      delete stripped.signature;
+      return await verifyReplySig(pairBody.token, sig, pairBody.pairingId,
+          correlationId, 200, JSON.stringify(stripped));
+    } catch (e) { return false; }
+  };
   // القناة المقترنة: الاعتماد بإثبات جسم الفراغ ثم الأغلفة الموقَّعة
   const ws = new WebSocket(WS_URL);
   // الصمّام الصادق لقصة تعلّقت: مؤقت حقيقي مسمّى فوق أي مرورٍ شرعيٍّ
@@ -1643,6 +1766,9 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
     } else {
       mark('LAB-WSPAIR-CMD:' +
            (r.indexOf('"ok":true') !== -1 ? 'ok' : r));
+      // تحقق حقل التوقيع في إطار رد الأمر: رد بلا توقيع صحيح فشلٌ
+      const cmdSigOk = await verifyChannelReply(r, 'lab-ws-cmd-1');
+      mark('LAB-WSPAIR-CMD-SIG:' + (cmdSigOk ? 'ok' : 'failure'));
       // توقيع على بايتات أخرى فوق جسم الحاضر: token_required بلا أثر
       const swapProof = await signProof(
           pairBody.token, pairBody.pairingId, 'WS', '/ws', 'lab-ws-swap-1',
@@ -1673,6 +1799,10 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       mark('LAB-WSPAIR-STILL-OPEN:' +
            (r === null ? 'closed'
                        : (r.indexOf('"ok":true') !== -1 ? 'ok' : r)));
+      if (r !== null) {
+        mark('LAB-WSPAIR-CMD2-SIG:' +
+             (await verifyChannelReply(r, 'lab-ws-cmd-2') ? 'ok' : 'failure'));
+      }
     }
     ws.close();
   } catch (browserError) {
@@ -2093,6 +2223,176 @@ function wsScenario() {
           'verdict line, not the page source)',
     );
   });
+
+  // المشهد المقطوع: خادم الصفحة نفسه يمثل جسراً انقطع قبل إطاره
+  // الختامي — إطاران موقَّعان بالمفتاح الحقيقي (رمز المشهد) ثم
+  // ينتهي التدفق بلا إطار النتيجة — فالصفحة تتحقق من الإطارين ثم
+  // تعامل نهاية التدفق بلا إطار ختامي موقَّع فشلاً لا نتيجة
+  scene(
+    'a stream cut before its final signed frame is treated as a failure',
+    () async {
+      final token = generateBridgeToken();
+      final pairingId = 'cut-scene-pairing';
+      final correlationId = 'cut-scene';
+      String signedSseFrame(int frameNumber, String signedPart) {
+        final signature = hexEncode(
+          hmacSha256(
+            hexToBytes(token)!,
+            utf8.encode(
+              'r1-frame\n$pairingId\n$correlationId\n$frameNumber\n'
+              '${hexEncode(sha256(utf8.encode(signedPart)))}',
+            ),
+          ),
+        );
+        return '$signedPart: xbs $pairingId.$signature\n\n';
+      }
+
+      final cutFrames = <String>[
+        signedSseFrame(1, 'event: progress\ndata: {"step":1}\n'),
+        signedSseFrame(2, 'event: progress\ndata: {"step":2}\n'),
+      ];
+      String cutPageOf() =>
+          '''
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>localhost_bridge cut-stream lab</title></head>
+<body>
+<pre id="lab-results"></pre>
+<script>
+'use strict';
+const TOKEN_HEX = '$token';
+const PAIRING_ID = '$pairingId';
+const CID = '$correlationId';
+const results = document.getElementById('lab-results');
+const marks = [];
+function mark(line) { marks.push(line); results.textContent += line + '\\n'; }
+
+// تحقق إطار التدفق بWebCrypto بمشتق مفتاح الإثبات نفسه (البايتات
+// المفكوكة): نص r1-frame برقم الإطار فوق بايتاته الموقَّعة
+async function verifyFrameSig(sigValue, frameNumber, frameText) {
+  const dot = sigValue.indexOf('.');
+  if (dot <= 0) return false;
+  if (sigValue.slice(0, dot) !== PAIRING_ID) return false;
+  const sigBytes = new Uint8Array(
+      sigValue.slice(dot + 1).match(/.{2}/g).map(h => parseInt(h, 16)));
+  const frameDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(frameText));
+  const canonical = 'r1-frame\\n' + PAIRING_ID + '\\n' + CID + '\\n' +
+      frameNumber + '\\n' +
+      Array.from(new Uint8Array(frameDigest))
+          .map(b => b.toString(16).padStart(2, '0')).join('');
+  const keyBytes = new Uint8Array(
+      TOKEN_HEX.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+  return crypto.subtle.verify(
+      'HMAC', key, sigBytes, new TextEncoder().encode(canonical));
+}
+
+(async () => {
+  mark('LAB-CUT-PAGE:' + location.origin);
+  try {
+    const res = await fetch('/cut-stream');
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let text = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += dec.decode(chunk.value, {stream: true});
+    }
+    const blocks = text.split('\\n\\n').filter(function (b) {
+      return b.trim() !== '';
+    });
+    let finalSignedFrameSeen = false;
+    let allVerified = blocks.length > 0;
+    for (let i = 0; i < blocks.length; i++) {
+      const lines = blocks[i].split('\\n');
+      const sigLine = lines.find(function (l) { return l.startsWith(': xbs '); });
+      if (!sigLine) {
+        allVerified = false;
+        mark('LAB-STREAM-FRAME:' + (i + 1) + ':unsigned');
+        continue;
+      }
+      // الجزء الموقَّع ينتهي بسطره الذاتي: ما قبل سطر التوقيع كما هو
+      const signedPart = blocks[i].substring(0, blocks[i].indexOf(': xbs '));
+      const ok = await verifyFrameSig(
+          sigLine.slice(': xbs '.length), i + 1, signedPart);
+      if (!ok) {
+        allVerified = false;
+        mark('LAB-STREAM-FRAME-BAD:' + (i + 1));
+        continue;
+      }
+      mark('LAB-STREAM-FRAME-VERIFIED:' + (i + 1));
+      if (lines.find(function (l) { return l.startsWith('event: result'); })) {
+        finalSignedFrameSeen = true;
+      }
+    }
+    // نهاية التدفق بلا إطار ختامي موقَّع: فشلٌ لا نتيجة — فلا يُسقط
+    // المنتحل آخر الإطارات ويظن قارئ الصفحة التدفق تاماً
+    if (!finalSignedFrameSeen) {
+      mark('LAB-STREAM-CUT:failure');
+    } else if (allVerified) {
+      mark('LAB-STREAM-COMPLETE:verified');
+    } else {
+      mark('LAB-STREAM-COMPLETE:bad-signature');
+    }
+  } catch (browserError) {
+    mark('LAB-CUT:THREW');
+  }
+})();
+</script>
+</body>
+</html>
+''';
+      final pageServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(pageServer.close);
+      pageServer.listen((request) async {
+          if (request.uri.path == '/cut-stream') {
+            // القطع: الإطاران الموقَّعان ثم إغلاق جهة الكتابة بلا إطار
+            // النتيجة — نهايةُ تدفقٍ صادقة المحاكاة للانقطاع
+            request.response.headers.set('content-type', 'text/event-stream');
+            request.response.add(utf8.encode(cutFrames.join()));
+            await request.response.flush();
+            await request.response.close();
+            return;
+          }
+        request.response.headers.contentType = ContentType.html;
+        request.response.write(cutPageOf());
+        await request.response.close();
+      }, onError: (Object _) {});
+      final dom = _flat(
+        await _dumpDom(
+          'http://127.0.0.1:${pageServer.port}/',
+          'j16-cut-stream-dom.txt',
+          virtualTimeBudgetMs: 60000,
+        ),
+      );
+      expect(
+        dom,
+        contains('LAB-STREAM-FRAME-VERIFIED:1\n'),
+        reason: 'the first cut frame verifies with its r1-frame number',
+      );
+      expect(
+        dom,
+        contains('LAB-STREAM-FRAME-VERIFIED:2\n'),
+        reason: 'the second cut frame verifies too',
+      );
+      expect(
+        dom,
+        contains('LAB-STREAM-CUT:failure'),
+        reason:
+            'a stream that ends without its final signed frame is treated '
+            'as a failure - the page never mistakes partial progress for '
+            'a result',
+      );
+      expect(
+        dom,
+        isNot(contains('LAB-STREAM-COMPLETE')),
+        reason: 'the cut stream is never reported complete',
+      );
+    },
+  );
 
   scene('ws://127.0.0.1 from a real page: the handshake upgrades through the '
       'origin gates, the first message authenticates, and the command reply '
