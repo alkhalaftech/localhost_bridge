@@ -190,6 +190,24 @@ String hexEncode(List<int> bytes) {
   return out.toString();
 }
 
+/// Decodes exactly 64 hex characters into their 32 bytes - null on any
+/// other length or a non-hex character (the proof's regex has already
+/// guaranteed hex, so this is belt and suspenders). The one decoder for
+/// every HMAC key derived from a token: the pairing proof gate and the
+/// reply signatures share it, so both sides always mean the token's raw
+/// bytes and never the text's own UTF-8 bytes.
+List<int>? hexToBytes(String hex) {
+  if (hex.length != 64) return null;
+  final out = List<int>.filled(32, 0);
+  for (var i = 0; i < 32; i++) {
+    final high = int.tryParse(hex[i * 2], radix: 16);
+    final low = int.tryParse(hex[i * 2 + 1], radix: 16);
+    if (high == null || low == null) return null;
+    out[i] = high * 16 + low;
+  }
+  return out;
+}
+
 /// Constant-time comparison of two byte lists - the verdict a signature
 /// check reads, so a wrong guess learns nothing from how long the check
 /// took. The iteration count is fixed before any byte logic: the longer

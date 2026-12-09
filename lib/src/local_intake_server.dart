@@ -3367,6 +3367,10 @@ class LocalIntakeServer {
     // الاستقبال إلى الرد. العلم يرافق المهلة الكلية: يظل حياً في طور
     // ما قبل المعالج ويُطفأ عند استدعاء onCommand (أدناه)
     var totalDeadlineLive = true;
+    // راية التحقق في نطاق الطلب كله: ما قبل تحقق إثبات الاقتران
+    // رفضٌ بلا توقيع، وما بعده رفضٌ وردٌ يوقَّعان على مفتاح الإثبات —
+    // تعلوها شبكة الأمان فيردُ 500 الأماني موقَّع بعد التحقق لا قبله
+    var proofVerified = false;
     final work = _tel.measure<void>(
       'intake.handleRequest',
       () async {
@@ -3586,6 +3590,8 @@ class LocalIntakeServer {
               );
               return;
             }
+            // التحقق تم: ما بعده من رفضٍ وردٍ يُوقَّع على مفتاح الإثبات
+            proofVerified = true;
             admission.settle();
             // قلب التسوية يُجاب: توأم متزامن سوّى قبله فانقلب السجل
             // إلى رفض الواقع القائم (إعادة إثبات أو حصة ممتلئة) —
@@ -3596,6 +3602,7 @@ class LocalIntakeServer {
               admission,
               origin,
               bodyFullyRead: true,
+              signedCorrelationId: correlationId,
             )) {
               return;
             }
@@ -3810,17 +3817,29 @@ class LocalIntakeServer {
               case _DedupVerdictKind.entered:
                 dedupTicketKey = verdict.ticketKey;
               case _DedupVerdictKind.replay:
-                // الإعادة الحرفية: العقد المخزن وحده لا تنفيذ ثانٍ
+                // الإعادة الحرفية: البايتات المخزنة هي البايتات النهائية
+                // التي أجاب السلك أول مرة فتعاد كما هي — لا إعادة بناء
+                // يفرق حقل الرسالة عند إطفاء المطوّلات — وتُوقَّع فوق
+                // بايتاتها المخزنة نفسها كالأصل
                 final stored = verdict.entry!;
-                await _reply(
+                final storedBody = stored.wireBody!;
+                final replayStatus =
+                    stored.wireStatus ??
+                    (stored.outcome!.ok
+                        ? HttpStatus.ok
+                        : HttpStatus.internalServerError);
+                await _replyStored(
                   response,
-                  status:
-                      stored.wireStatus ??
-                      (stored.outcome!.ok
-                          ? HttpStatus.ok
-                          : HttpStatus.internalServerError),
-                  json: _dedupBodyJson(stored.outcome!, stored.verbose),
-                  bodyFullyRead: true,
+                  status: replayStatus,
+                  body: storedBody,
+                  signature: proofVerified
+                      ? _replySignature(
+                          admission,
+                          correlationId: correlationId,
+                          status: replayStatus,
+                          bodyBytes: storedBody,
+                        )
+                      : null,
                 );
                 return;
               case _DedupVerdictKind.duplicateInFlight:
@@ -3832,6 +3851,8 @@ class LocalIntakeServer {
                       'This command is still running - retry shortly; the '
                       'stored reply answers when it settles',
                   bodyFullyRead: true,
+                  signedAfterProof: proofVerified ? admission : null,
+                  signedCorrelationId: correlationId,
                 );
                 return;
               case _DedupVerdictKind.duplicateSettled:
@@ -3842,6 +3863,8 @@ class LocalIntakeServer {
                       'This command already ran and settled - its reply was '
                       'not stored for its size, and it will not run again',
                   bodyFullyRead: true,
+                  signedAfterProof: proofVerified ? admission : null,
+                  signedCorrelationId: correlationId,
                 );
                 return;
               case _DedupVerdictKind.correlationReused:
@@ -3852,6 +3875,8 @@ class LocalIntakeServer {
                       'This correlation id was already used for a different '
                       'command (the request fingerprint differs)',
                   bodyFullyRead: true,
+                  signedAfterProof: proofVerified ? admission : null,
+                  signedCorrelationId: correlationId,
                 );
                 return;
               case _DedupVerdictKind.ledgerFull:
@@ -3863,6 +3888,8 @@ class LocalIntakeServer {
                       'The dedup ledger share is full of running entries - '
                       'retry shortly',
                   bodyFullyRead: true,
+                  signedAfterProof: proofVerified ? admission : null,
+                  signedCorrelationId: correlationId,
                 );
                 return;
             }
@@ -3915,8 +3942,11 @@ class LocalIntakeServer {
                 (settledOutcome) => _commandDedup.settleOutcome(
                   dedupTicketKey,
                   settledOutcome,
-                  verboseErrors,
-                  _dedupBodyUtf8Length(settledOutcome, verboseErrors),
+                  // البايتات النهائية المخزنة: نفس رندر الرد الواحد —
+                  // الإعادة تعيدها حرفاً لا بإعادة بناء
+                  utf8.encode(
+                    jsonEncode(_dedupBodyJson(settledOutcome, verboseErrors)),
+                  ),
                   wireStatus: _outcomeStatusFor(settledOutcome),
                 ),
                 onError: (Object _) => _commandDedup.settleFailure(
@@ -3936,6 +3966,8 @@ class LocalIntakeServer {
               code: 'handler_timeout',
               message: 'The command handler exceeded its time budget',
               bodyFullyRead: true,
+              signedAfterProof: proofVerified ? admission : null,
+              signedCorrelationId: correlationId,
             );
             return;
           }
@@ -3959,29 +3991,10 @@ class LocalIntakeServer {
                   '$_maxReplyDataBytes-byte page cap - the result is '
                   'refused whole, never truncated',
               bodyFullyRead: true,
+              signedAfterProof: proofVerified ? admission : null,
+              signedCorrelationId: correlationId,
             );
             return;
-          }
-          // نص المضيف تحت سقفه (خيار): السقف بالبايتات على السلك (UTF-8)
-          // لا بالمحارف — النص متعدد البايتات كان يعبر السقف البايتي
-          // المتوهم بعدد محارفه، والقص الآن عند حدّ محرفٍ كامل حصراً فلا
-          // يسافر نصفُ محرفٍ قط (المحرف متعدد البايتات لا يُجزأ: إما
-          // كله أو يسقط كله)، والرمز وشكل الرد لا يمسّهما القص، والمطفأ
-          // (وصفر) يمرر النص كله، والسالب رماه بناء الخادم
-          var hostMessage = result.errorMessage ?? 'Command execution failed';
-          final messageCap = config.maxErrorMessageLength;
-          if (messageCap > 0) {
-            final encoded = utf8.encode(hostMessage);
-            if (encoded.length > messageCap) {
-              var cut = messageCap;
-              // الرجوع من حدّ البايتات إلى بداية المحرف: بايتُ تتمة
-              // (10xxxxxx) يعني وقوفاً وسط محرفٍ فيتراجع القصُّ إلى
-              // بدايته فيسقط المحرف كله لا نصفه
-              while (cut > 0 && (encoded[cut] & 0xC0) == 0x80) {
-                cut--;
-              }
-              hostMessage = utf8.decode(encoded.sublist(0, cut));
-            }
           }
           // حالة الرفض المعلّمة من المعالج (خيار): داخل 400..499 تصل
           // السلك بدل الـ500 الافتراضي، وخارجها تُتجاهل بتحذير مكبوح —
@@ -4004,19 +4017,24 @@ class LocalIntakeServer {
               }
             }
           }
+          // نص الرد النهائي برندرٍ واحد مع خزن السجل: البايتات نفسها
+          // للسلك وللخزن فالإعادة تعيدها حرفاً بلا إعادة بناء تفرق
+          // حقل الرسالة عند إطفاء المطوّلات
+          final replyJson = _dedupBodyJson(result, verboseErrors);
+          final replyBytes = utf8.encode(jsonEncode(replyJson));
           await _reply(
             response,
             status: outcomeStatus,
-            json: {
-              'ok': result.ok,
-              if (!result.ok)
-                'error': result.errorCode ?? config.fallbackErrorCode,
-              // نص المضيف للمعتمدين حصرا — الرمز عقد الجميع
-              if (!result.ok && verboseErrors) 'message': hostMessage,
-              // بيانات المضيف للصفحة: فوق السقف رُفض الرد كله أعلاه
-              'data': ?pageData,
-            },
+            json: replyJson,
             bodyFullyRead: true,
+            signature: proofVerified
+                ? _replySignature(
+                    admission,
+                    correlationId: correlationId,
+                    status: outcomeStatus,
+                    bodyBytes: replyBytes,
+                  )
+                : null,
           );
         } catch (error, stack) {
           _tel.error(
@@ -4034,6 +4052,20 @@ class LocalIntakeServer {
               'message': 'Internal server error',
             },
             bodyFullyRead: true,
+            signature: proofVerified
+                ? _replySignature(
+                    admission,
+                    correlationId: correlationId,
+                    status: HttpStatus.internalServerError,
+                    bodyBytes: utf8.encode(
+                      jsonEncode(const {
+                        'ok': false,
+                        'error': 'internal',
+                        'message': 'Internal server error',
+                      }),
+                    ),
+                  )
+                : null,
           );
         }
       },
@@ -4187,6 +4219,7 @@ class LocalIntakeServer {
     String? origin, {
     bool headOnly = false,
     bool bodyFullyRead = false,
+    String? signedCorrelationId,
   }) async {
     final rejection = admission.rejection;
     if (rejection == null) {
@@ -4226,6 +4259,10 @@ class LocalIntakeServer {
       message: rejection.message,
       bodyFullyRead: bodyFullyRead,
       headOnly: headOnly,
+      // انقلابُ التسوية بعد تحقق الإثبات (بوابة قراءة الجسم) موقَّع
+      // كالرد — ومعرف الارتباط الممرر هو خيط التوقيع
+      signedAfterProof: signedCorrelationId == null ? null : admission,
+      signedCorrelationId: signedCorrelationId,
     );
     return true;
   }
@@ -5086,12 +5123,10 @@ class LocalIntakeServer {
         case _DedupVerdictKind.entered:
           dedupTicketKey = verdict.ticketKey;
         case _DedupVerdictKind.replay:
-          // الإعادة الحرفية: عقد النتيجة المخزنة لا تنفيذ ثانٍ
+          // الإعادة الحرفية: بايتات إطار الرد المخزنة تعاد كما هي —
+          // لا إعادة بناء يفرق حقل الرسالة عند إطفاء المطوّلات
           final stored = verdict.entry!;
-          return _wsReplyFrame(
-            ws,
-            _contractFrame(stored.outcome!, stored.verbose),
-          );
+          return _wsReplyRaw(ws, stored.wireBody!);
         case _DedupVerdictKind.duplicateInFlight:
           return _wsReplyOnce(
             ws,
@@ -5137,8 +5172,9 @@ class LocalIntakeServer {
           (settledOutcome) => _commandDedup.settleOutcome(
             dedupTicketKey,
             settledOutcome,
-            verbose,
-            _dedupBodyUtf8Length(settledOutcome, verbose),
+            // بايتات إطار الرد النهائي كما تُكتب على القناة — الإعادة
+            // تعيدها حرفاً
+            utf8.encode(jsonEncode(_contractFrame(settledOutcome, verbose))),
           ),
           onError: (Object _) =>
               _commandDedup.settleFailure(dedupTicketKey, verbose: verbose),
@@ -5182,6 +5218,16 @@ class LocalIntakeServer {
   void _wsReplyFrame(WebSocket ws, Map<String, Object?> frame) {
     try {
       ws.add(jsonEncode(frame));
+    } on Object {
+      // القناة ماتت وسط الرد
+    }
+  }
+
+  // إطار الإعادة الحرفية: البايتات المخزنة نصٌ JSON سليم فتعاد نصاً
+  // بايتاً ببايت كما أجاب السلك أول مرة
+  void _wsReplyRaw(WebSocket ws, List<int> bytes) {
+    try {
+      ws.add(utf8.decode(bytes));
     } on Object {
       // القناة ماتت وسط الرد
     }
@@ -5265,22 +5311,48 @@ class LocalIntakeServer {
       demandCredential: true,
     );
     admission.settle();
-    final rejection = admission.rejection;
-    if (rejection != null) {
-      // عدّ الخادم من العداد الواحد — سجل القبول عدّ أثره وحده،
-      // والرمز الحقيقي من السجل في إطار الرفض والقناة باقية
-      _noteRejection(rejection.code);
+    // إطار القناة المقترنة موقَّع: حقل التوقيع فوق بايتات الإطار بغيره
+    // — نصّه r1 بالحالة 200 (إطار الرد هو الرد على القناة) ومعرف
+    // الارتباط الموقَّع في الغلاف، والمفتاح اشتقاقُ الإثبات ذاته.
+    // ورفضُ ما قبل تحقق الإثبات (غلاف فاسد) يبقى بلا توقيع عمداً:
+    // توقيع ما قبل التحقق يعطي منتحل الحملة قناة توقيع بلا هوية
+    // يوقع بها ما شاء على هذا الخادم
+    Map<String, Object?> signedFrame(Map<String, Object?> frame) {
+      final pairingId = admission.pairingId;
+      if (pairingId == null) return frame;
+      final key = protection.pairingSignatureKey(pairingId);
+      if (key == null) return frame;
+      final bytes = utf8.encode(jsonEncode(frame));
+      final canonical =
+          'r1\n$pairingId\n$envelopeCid\n200\n'
+          '${hexEncode(sha256(bytes))}';
+      final signature = hexEncode(hmacSha256(key, utf8.encode(canonical)));
+      return {...frame, 'signature': '$pairingId.$signature'};
+    }
+
+    // رفضُ ما بعد التسوية إطارٌ موقَّع والقناة تبقى
+    void signedOnce(String code, String message) {
+      _noteRejection(code);
       try {
         ws.add(
-          jsonEncode(<String, Object?>{
-            'ok': false,
-            'error': rejection.code,
-            'message': rejection.message,
-          }),
+          jsonEncode(
+            signedFrame(<String, Object?>{
+              'ok': false,
+              'error': code,
+              'message': message,
+            }),
+          ),
         );
       } on Object {
         // القناة ماتت وسط الرد — الحلقة تجيب موتها
       }
+    }
+
+    final rejection = admission.rejection;
+    if (rejection != null) {
+      // عدّ الخادم من العداد الواحد — سجل القبول عدّ أثره وحده،
+      // والرمز الحقيقي من السجل في إطار الرفض والقناة باقية
+      signedOnce(rejection.code, rejection.message);
       return;
     }
     // ٣) فحوص الحمولة على نص الأمر بذاتها وأكوادها المسجلة — بعد
@@ -5290,8 +5362,7 @@ class LocalIntakeServer {
       config.maxJsonElements,
       config.maxJsonDepth,
     )) {
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'payload_too_complex',
         'Message has too many JSON elements or is nested too deeply '
             '(over ${config.maxJsonElements} elements or '
@@ -5300,8 +5371,7 @@ class LocalIntakeServer {
       );
     }
     if (config.requireValidJsonShape && !_jsonShapeComplete(commandBody)) {
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'malformed_json_shape',
         'Message claims a JSON container shape but is not structurally '
             'complete — send the whole JSON document',
@@ -5311,31 +5381,27 @@ class LocalIntakeServer {
     try {
       payloads = _extractPayloads(commandBody, declaredJson: false);
     } on _UnsupportedPayloadShapeException {
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'unsupported_payload_shape',
         'JSON message has a known-but-unsupported shape (object without '
             'known command keys)',
       );
     } on _StrictPayloadItemException {
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'invalid_payload_item',
         'Command list carries a non-string or empty element (strict item '
             'checking is on)',
       );
     } on _InvalidJsonException {
-      return _wsReplyOnce(ws, 'invalid_json', 'The message is not valid JSON');
+      return signedOnce('invalid_json', 'The message is not valid JSON');
     } on _NonJsonBodyException {
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'non_json_body',
         'This channel accepts JSON messages only — send the command as JSON',
       );
     }
     if (payloads.isEmpty) {
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'empty_payload',
         'No valid command payload found in the message',
       );
@@ -5350,8 +5416,7 @@ class LocalIntakeServer {
       if (line != null) {
         _tel.warn(line, category: BridgeCategory.network);
       }
-      return _wsReplyOnce(
-        ws,
+      return signedOnce(
         'server_busy',
         'The server is busy right now — please retry shortly',
       );
@@ -5391,7 +5456,7 @@ class LocalIntakeServer {
       reply = _contractFrame(awaited, verbose);
     }
     try {
-      ws.add(jsonEncode(reply));
+      ws.add(jsonEncode(signedFrame(reply)));
     } on Object {
       // القناة ماتت وسط الرد — الحلقة تجيب موتها
     }
@@ -5583,6 +5648,69 @@ class LocalIntakeServer {
   //   ([json] = null) للـ204.
   // لا مسار ردٍّ يختار إغلاقه بنفسه بعد اليوم — القرار كلُّه هنا من
   // الحقيقة الواحدة، والقيم (الحالة والجسم) تمر من المواضع إليه.
+  // توقيع الرد المقترن: مفتاح الإثبات نفسه باشتقاقه الحرفي — البايتات
+  // المفكوكة من توكن الاقتران الحي بدالة الاشتقاق الواحدة المشتركة مع
+  // باب الإثبات (hexToBytes في digest)، لا بايتات النص السداسي ولا
+  // نسخة ثانية للاشتقاق. نصّه r1 فلا يُقبل توقيع إطار التدفق مكانه
+  // (نص الإطار r1-frame برقمه)، وردٌ بلا معرف اقتران أو بمعرف غير حي
+  // لا توقيع له — قناةُ توقيع بلا هوية لا تُفتح.
+  String? _replySignature(
+    IntakeAdmission admission, {
+    required String correlationId,
+    required int status,
+    required List<int> bodyBytes,
+  }) {
+    final pairingId = admission.pairingId;
+    if (pairingId == null) return null;
+    final key = protection.pairingSignatureKey(pairingId);
+    if (key == null) return null;
+    final canonical =
+        'r1\n$pairingId\n$correlationId\n$status\n'
+        '${hexEncode(sha256(bodyBytes))}';
+    final signature = hexEncode(hmacSha256(key, utf8.encode(canonical)));
+    return '$pairingId.$signature';
+  }
+
+  // توقيع إطار التدفق: نصّه r1-frame برقم الإطار (يبدأ من 1 تصاعدياً
+  // بلا فجوات لكل معرف ارتباط) فوق بايتات الإطار الموقَّعة — فلا يصلح
+  // توقيع إطار رقمه 200 توقيعاً لرد حالته 200 وجسمه بايتات ذلك الإطار
+  String? _frameSignature(
+    IntakeAdmission admission, {
+    required String correlationId,
+    required int frameNumber,
+    required List<int> frameBytes,
+  }) {
+    final pairingId = admission.pairingId;
+    if (pairingId == null) return null;
+    final key = protection.pairingSignatureKey(pairingId);
+    if (key == null) return null;
+    final canonical =
+        'r1-frame\n$pairingId\n$correlationId\n$frameNumber\n'
+        '${hexEncode(sha256(frameBytes))}';
+    final signature = hexEncode(hmacSha256(key, utf8.encode(canonical)));
+    return '$pairingId.$signature';
+  }
+
+  // رد الإعادة الحرفية: البايتات المخزنة هي البايتات النهائية التي
+  // أجاب السلك أول مرة فتعاد كما هي — لا إعادة بناء يفرق حقل الرسالة
+  // عند إطفاء المطوّلات — والتوقيع فوق البايتات المخزنة نفسها كالأصل
+  Future<void> _replyStored(
+    HttpResponse response, {
+    required int status,
+    required List<int> body,
+    String? signature,
+  }) async {
+    if (signature != null) {
+      response.headers.set('X-Bridge-Signature', signature);
+    }
+    try {
+      final socket = await _detachAndReply(response, status, body);
+      _discardDetached(socket);
+    } on Object {
+      // العميل انقطع قبل الرد أو أثناءه: الدمّر تم من الداخل
+    }
+  }
+
   Future<void> _reply(
     HttpResponse response, {
     required int status,
@@ -5592,7 +5720,13 @@ class LocalIntakeServer {
     bool immediateCut = false,
     bool safetyRetry = false,
     bool headOnly = false,
+    String? signature,
   }) async {
+    // الترويسة تُضبط على كائن الرد قبل أي كتابة: المسار المُدار يكتبها
+    // والمسار المنتزع ينسخ الترويسات الجارية في رأسه اليدوي
+    if (signature != null) {
+      response.headers.set('X-Bridge-Signature', signature);
+    }
     if (!bodyFullyRead) {
       if (json == null) {
         // الـ204 بلا جسم: الترويسات الجارية تُنسخ والتأطيرية Content-Length: 0
@@ -5698,20 +5832,35 @@ class LocalIntakeServer {
     bool headOnly = false,
     bool protocolShape = false,
     bool pairingRoute = false,
+    IntakeAdmission? signedAfterProof,
+    String? signedCorrelationId,
   }) async {
     final spec = _noteRejection(
       code,
       protocolShape: protocolShape,
       pairingRoute: pairingRoute,
     );
+    final json = {'ok': false, 'error': code, 'message': message};
+    // رفض ما بعد التحقق من الإثبات يُوقَّع كالرد — وما قبله بلا توقيع
+    // عمداً: توقيعُ رفضٍ قبل التحقق يعطي منتحل الحملة قناة توقيع بلا
+    // هوية يوقع بها ما شاء على هذا الخادم
+    final signature = signedAfterProof == null
+        ? null
+        : _replySignature(
+            signedAfterProof,
+            correlationId: signedCorrelationId ?? '',
+            status: spec.status,
+            bodyBytes: utf8.encode(jsonEncode(json)),
+          );
     await _reply(
       response,
       status: spec.status,
-      json: {'ok': false, 'error': code, 'message': message},
+      json: json,
       bodyFullyRead: bodyFullyRead,
       forceConnectionClose: bodyFullyRead,
       immediateCut: spec.immediateCut,
       headOnly: headOnly,
+      signature: signature,
     );
   }
 
@@ -5867,6 +6016,26 @@ class LocalIntakeServer {
       });
     }
 
+    // ترقيم الإطارات من 1 تصاعدياً بلا فجوات لكل معرف ارتباط، وكل
+    // إطار موقَّع فوق بايتاته (سطرا الحدث والبيانات) بنص r1-frame —
+    // والتوقيع يسافر سطر تعليق SSE داخل الإطار ذاته (': xbs ') لا
+    // يقرؤه EventSource فيبقى البيانات عقد الصفحة، والإطار الختامي
+    // يحمل رقمه في السلسلة كإخوته فلا تدفقٌ بلا ختام موقَّع
+    var frameNo = 0;
+    String signedSse(String event, String encodedJson) {
+      frameNo++;
+      final signedPart = '$event\ndata: $encodedJson\n';
+      final signature = _frameSignature(
+        admission,
+        correlationId: correlationId,
+        frameNumber: frameNo,
+        frameBytes: utf8.encode(signedPart),
+      );
+      return signature == null
+          ? '$signedPart\n'
+          : '$signedPart: xbs $signature\n\n';
+    }
+
     // حسم القناة بعد آخر إطار: إغلاق جهة الكتابة (الفين) ثم التفريغ
     // المحدود الباقي بلا مقعد — نمط حسم الرد الواحد نفسه. انقطاع
     // الطرف قبل الإطار يجعل الدمّر وحده الباقي؛ فلا مقبس يبقى بعد
@@ -5885,7 +6054,7 @@ class LocalIntakeServer {
         // المشاهد رحل سابقاً — الكتابة تحكم بعدها
       }
       try {
-        socket.add(utf8.encode('event: result\ndata: ${jsonEncode(json)}\n\n'));
+        socket.add(utf8.encode(signedSse('event: result', jsonEncode(json))));
         await socket.flush();
         await socket.close();
       } on Object {
@@ -5925,7 +6094,7 @@ class LocalIntakeServer {
         }
         return;
       }
-      send('event: progress\ndata: $encoded\n\n');
+      send(signedSse('event: progress', encoded));
     }
 
     final commandFuture = onCommand(
@@ -5961,8 +6130,11 @@ class LocalIntakeServer {
           (settledOutcome) => _commandDedup.settleOutcome(
             dedupTicketKey,
             settledOutcome,
-            verboseErrors,
-            _dedupBodyUtf8Length(settledOutcome, verboseErrors),
+            // الخاتمة وحدها ما يخزن بجسم ردٍ عادي — الإعادة تقرأ الرد
+            // العادي بايتاته النهائية لا الإطارات
+            utf8.encode(
+              jsonEncode(_dedupBodyJson(settledOutcome, verboseErrors)),
+            ),
             wireStatus: _outcomeStatusFor(settledOutcome),
           ),
           onError: (Object _) => _commandDedup.settleFailure(
@@ -6456,7 +6628,7 @@ class LocalIntakeServer {
       // المتصفح لا يكشف ترويسات غير القائمة الآمنة — هاتان ليستا منها
       response.headers.set(
         'Access-Control-Expose-Headers',
-        'Retry-After, X-Correlation-Id',
+        'Retry-After, X-Correlation-Id, X-Bridge-Signature',
       );
     }
   }
@@ -6620,9 +6792,6 @@ class LocalIntakeServer {
       if (verbose) 'message': hostMessage,
     };
   }
-
-  int _dedupBodyUtf8Length(CommandOutcome result, bool verbose) =>
-      utf8.encode(jsonEncode(_dedupBodyJson(result, verbose))).length;
 }
 
 /// One server-side entry: entered before the work runs, settled once
@@ -6644,6 +6813,11 @@ class _ServerDedupEntry {
   CommandOutcome? outcome;
   bool verbose = false;
   bool bodyOverCap = false;
+
+  /// The exact wire body the first reply carried - the replay writes
+  /// these bytes as they are, never a re-render that could differ (a
+  /// message field gained or lost when verbosity is off).
+  List<int>? wireBody;
 
   /// The wire status the first reply carried (the handler's marked
   /// refusal inside 400..499, or 500) - the replay answers with the
@@ -6823,15 +6997,15 @@ class _ServerCommandDedup {
     return _ServerDedupVerdict(_DedupVerdictKind.entered, ticketKey: key);
   }
 
-  /// Settles the entry with the handler's final outcome - the stored
-  /// verdict that every later retry reads. A settle for an unknown or
-  /// already-settled entry does nothing: the first settle of a running
-  /// entry wins, and a verdict is never rebuilt or amended.
+  /// Settles the entry with the handler's final outcome and the exact
+  /// wire body the first answer carried - the stored verdict that every
+  /// later retry reads byte for byte, never rebuilt. A settle for an
+  /// unknown or already-settled entry does nothing: the first settle of
+  /// a running entry wins, and a verdict is never rebuilt or amended.
   void settleOutcome(
     String? key,
     CommandOutcome outcome,
-    bool verbose,
-    int storedBodyUtf8Length, {
+    List<int> wireBody, {
     int? wireStatus,
   }) {
     if (key == null) return;
@@ -6840,14 +7014,14 @@ class _ServerCommandDedup {
     entry
       ..running = false
       ..outcome = outcome
-      ..verbose = verbose
-      ..bodyOverCap = storedBodyUtf8Length > storedReplyCapBytes
+      ..wireBody = wireBody
+      ..bodyOverCap = wireBody.length > storedReplyCapBytes
       ..wireStatus = wireStatus;
   }
 
-  /// Settles an entry whose handler threw - the stored verdict mirrors
-  /// the standing internal reply the wire answered the first time, so
-  /// the replay reads the same failure letter for letter.
+  /// Settles an entry whose handler threw - the stored bytes mirror the
+  /// standing internal reply the wire answered the first time (message
+  /// included), so the replay reads the same failure letter for letter.
   void settleFailure(String? key, {bool verbose = false}) {
     settleOutcome(
       key,
@@ -6856,16 +7030,13 @@ class _ServerCommandDedup {
         errorCode: 'internal',
         errorMessage: 'Internal server error',
       ),
-      verbose,
-      utf8
-          .encode(
-            jsonEncode(<String, Object>{
-              'ok': false,
-              'error': 'internal',
-              'message': 'Internal server error',
-            }),
-          )
-          .length,
+      utf8.encode(
+        jsonEncode(<String, Object>{
+          'ok': false,
+          'error': 'internal',
+          'message': 'Internal server error',
+        }),
+      ),
       wireStatus: HttpStatus.internalServerError,
     );
   }

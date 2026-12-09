@@ -1990,29 +1990,26 @@ class IntakeProtection {
     // لا بايتات سلسلته السداسية — نفس ما يبنيه كود الصفحة في WebCrypto،
     // والتوكن المقترن دائما 64-hex (مولدها أو استعادتها بنفس الشكل).
     // اكتشف شاهد المتصفح الحقيقي هذا الالتباس: جانبا Dart اتفقا على
-    // utf8(السلسلة) بينما بنى المتصفح على النثر الحاكم فرفض
-    final keyBytes = _hexToBytes(record.token);
+    // utf8(السلسلة) بينما بنى المتصفح على النثر الحاكم فرفض.
+    // الاشتقاق بدالة فك واحدة مشتركة يشاركها توقيع الرد — لا نسخة
+    // ثانية يفترق عندها معنى «بايتات المفتاح» بين بابي الإثبات والرد
+    final keyBytes = hexToBytes(record.token);
     final expected = hmacSha256(
       keyBytes ?? utf8.encode(record.token),
       utf8.encode(canonical),
     );
-    final supplied = _hexToBytes(sigHex);
+    final supplied = hexToBytes(sigHex);
     return supplied != null && fixedTimeEquals(expected, supplied);
   }
 
-  /// Sixty-four hex characters to 32 bytes - null on anything else (the
-  /// proof's regex has already guaranteed hex, so this is belt and
-  /// suspenders).
-  static List<int>? _hexToBytes(String hex) {
-    if (hex.length != 64) return null;
-    final out = List<int>.filled(32, 0);
-    for (var i = 0; i < 32; i++) {
-      final high = int.tryParse(hex[i * 2], radix: 16);
-      final low = int.tryParse(hex[i * 2 + 1], radix: 16);
-      if (high == null || low == null) return null;
-      out[i] = high * 16 + low;
-    }
-    return out;
+  /// The decoded signing key of a live pairing - the exact bytes the
+  /// pairing proof's HMAC used - or null when the id names no live
+  /// pairing. The reply signatures read the key through this one lookup
+  /// so a reply is only ever signed by the proof's own key derivation.
+  List<int>? pairingSignatureKey(String pairingId) {
+    final record = _pairingIdIndex[pairingId];
+    if (record == null) return null;
+    return hexToBytes(record.token);
   }
 
   /// Records a verified proof's stamp on settle - the projection's pure
