@@ -528,7 +528,7 @@ fingerprint over the request path and the exact body bytes.
 | 409 | `duplicate_in_flight` | The same command is still running — `Retry-After: 1`. |
 | 409 | `duplicate_settled` | It already ran and settled; its reply was over the 4 KiB storage bound, so only the verdict is stored. It will not run again. |
 | 409 | `correlation_id_reused` | The same id arrived with a different request fingerprint — nothing runs, and the stored entry stays. |
-| 503 | `ledger_full` | Every entry in that source's 256-command share is still running — `Retry-After: 1`. |
+| 503 | `ledger_full` | Room was needed and no settled entry exists anywhere in the ledger to evict — every entry is still running — `Retry-After: 1`. |
 | 503 | `replay_memory_full` | The pairing replay memory is past its 4,096 cap with a 1,024-per-pairing share — no eviction; the newest proof refuses. |
 
 The ledger evicts settled entries, never running ones: a source's
@@ -536,7 +536,9 @@ share of 256 evicts its own oldest settled entry, and the global cap
 of 4,096 evicts the oldest settled entry anywhere. **The stated
 cost:** a retry of a command whose entry was evicted executes that
 command again - from the same source after 256 newer commands, from
-other sources when other sources fill the global cap. Entries live
+other sources when other sources fill the global cap, or when a single
+source's whole share is still running and the ledger-wide pass evicts
+their oldest settled entry to serve the new command. Entries live
 ten minutes on the ledger's own monotonic clock - independent of
 the wall clock - while the pairing replay memory keeps its separate
 120-second wall-clock window and refuses past its own 4,096 cap with
