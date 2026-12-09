@@ -236,9 +236,9 @@ void main() {
       final srv = _listedServer(rec, () => handlerCalls++);
       final p = await srv.start(preferredPort: 0);
       addTearDown(srv.stop);
-      // enctype="text/plain" sends name=value: the crafted pair below is
-      // valid JSON, and text/plain rides the allowed content types by
-      // default - the send used to reach the handler in full.
+      // ‏enctype="text/plain" يرسل name=value: الزوج المصنوع أدناه
+      // JSON صحيح، وtext/plain يسير ضمن أنواع المحتوى المسموحة
+      // افتراضياً — الإرسال كان يبلغ المعالج كاملاً.
       final r = await _exchange(
         p,
         _post(

@@ -1,9 +1,8 @@
-// Witness of the seven pre-seat cut paths over an incomplete declared body:
-// each path answers on the wire and cuts the connection - no reply hangs
-// forever and no socket survives the reply. Titles in English (published
-// package); the deadlines are deterministic through the injected clock, the
-// reply reader is bounded by a short timeout so a hang fails the test fast,
-// and every socket is destroyed in teardown.
+// شاهد مسارات القطع السبعة قبل المقاعد فوق جسم معلَن ناقص: كل مسار
+// يجيب على السلك ويقطع الاتصال — لا رد معلّق إلى الأبد ولا مقبس
+// ينجو بعد الرد. العناوين بالإنجليزية (حزمة منشورة)؛ والمهل حتمية
+// عبر الساعة المحقونة، وقارئ الرد محدود بمهلة قصيرة فيُسقط
+// التعليق الاختبارَ سريعاً، وكل مقبس يُدمَّر في التفكيك.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -64,6 +63,10 @@ Future<LocalIntakeServer> _startServer({
     onCommand: onCommand ?? (cmd) async => const CommandOutcome(ok: true),
     protection: protection,
     requestTimeout: requestTimeout,
+    // موضوع هذا الملف أشكال الرد والقطع فوق الأجسام الناقصة لا حصص
+    // الأصول — وسقف مقاعد المرسل الواحد يُرفع صراحة كي يبقى مشهد
+    // الانشغال العام (ستة عشر حاجزاً من أصل واحد) كما وُلد
+    config: const BridgeConfig(maxSeatsPerOrigin: 16),
   );
   await srv.start(preferredPort: 0);
   return srv;
@@ -155,7 +158,7 @@ class _Link {
       socket.add(utf8.encode('B'));
       await socket.flush();
     } on Object {
-      // already dead - fine
+      // ميت سلفاً — لا بأس
     }
   }
 
@@ -174,7 +177,7 @@ String _postHead(
     ..write('$method / HTTP/1.1\r\n')
     ..write('Host: ${host ?? '127.0.0.1:$port'}\r\n');
   if (origin != null) b.write('Origin: $origin\r\n');
-  if (token != null) b.write('X-Portal-Token: $token\r\n');
+  if (token != null) b.write('X-Bridge-Token: $token\r\n');
   if (correlationId != null) {
     b.write('X-Correlation-Id: $correlationId\r\n');
   }
@@ -206,7 +209,7 @@ String _statusOf(String head) => head.isEmpty ? '' : head.split('\r\n').first;
 
 void main() {
   setUp(() {
-    // a fresh clock cell per test so no test inherits another's advance
+    // خلية ساعة جديدة لكل اختبار فلا يرث اختبارٌ تقديمَ اختبار آخر
     _clockMs[0] = 0;
   });
 
@@ -344,7 +347,7 @@ void main() {
     _Link? liar;
     final holders = <Future<(int, String)>>[];
     try {
-      // fill all sixteen seats with handlers that entered but never finish
+      // املأ المقاعد الستة عشر كلها بمعالجات دخلت ولا تُكمل أبداً
       for (var i = 0; i < 16; i++) {
         holders.add(_post(srv.port, origin: 'https://portal.example'));
       }
@@ -359,8 +362,7 @@ void main() {
             'all sixteen handlers must be seated before the busy '
             'witness fires',
       );
-      // the seventeenth request with an incomplete declared body lands on
-      // the busy gate
+      // الطلب السابع عشر بجسم معلَن ناقص يهبط على بوابة الانشغال
       liar = await _Link.open(
         srv.port,
         _postHead(srv.port, origin: 'https://portal.example'),

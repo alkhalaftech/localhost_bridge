@@ -1,9 +1,8 @@
 // شاهد الحياد وشهود وجه النشر فقط هنا: مفردات المجال الداخلية لا تُشحن
 // مع الحزمة والوجه المنشور محايد — أي إضافة تفشل وتُطلب تعليل موثق.
-// frozen-neutrality witness: the domain-term scan in lib matches the
-// full set against the frozen allowlist - empty since lib went fully
-// neutral - and the vocabulary witness bans the original product's
-// wording outright.
+// شاهد الحياد المجمد: مسح مصطلحات المجال في lib يقابل المجموعة
+// كاملة بالمسموحات المجمدة — فارغة منذ صار lib محايداً تماماً —
+// وشاهد المفردات يحظر مفردات المنتج الأصلي حظراً مطلقاً.
 import 'dart:io';
 
 import 'package:test/test.dart';
@@ -68,11 +67,11 @@ void main() {
   test(
     'product-vocabulary neutrality: no original-product wording anywhere in lib',
     () {
-      // The published face describes a host logger, plain commands, and a
-      // local Dart app. The original product's own vocabulary - its logger
-      // type name, its "label commands" phrase, its printing wording -
-      // never ships in lib, in comments included: the scan is whole-file,
-      // so a comment cannot carry what the docs promise is absent.
+      // الوجه المنشور يوصف بمسجّل لمضيف وأوامر عادية وتطبيق Dart
+      // محلي. ومفردات المنتج الأصلي بعينها — اسم نوع مسجّله،
+      // وعبارته «label commands»، وصياغته في الطباعة — لا تُشحن في
+      // lib ولا في التعليقات: المسح على الملف كله، فلا تعليق يحمل
+      // ما تَعِد الوثائق بغيابه.
       final vocabRe = RegExp(
         'AppLogger|label commands|printing',
         caseSensitive: false,

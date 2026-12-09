@@ -1,0 +1,201 @@
+# The security witness: a workflow that runs only on witness/** branches.
+# A witness branch carries one deliberately failing probe plus the file
+# naming that probe as its expected red, so the suite stays green on the
+# witness exactly when the run turned red precisely as expected - and a
+# run that is green while the probe still exists, red anywhere beyond the
+# expected set, or cut before its end, is a red witness. This is how the
+# harness itself is proven on every push of a witness branch, on CI,
+# before any real fix rides a normal branch.
+# This file never names any repository, and it carries no secrets and no
+# repository variables. Actions are pinned to full commit SHAs instead of
+# mutable major tags - a supply-chain measure, so a moved tag cannot
+# change what runs here. The workflow token is dropped to read-only:
+# nothing here writes back.
+name: security-witness
+
+on:
+  push:
+    branches:
+      - 'witness/**'
+
+# One run per ref: a new push cancels the older run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [stable, 3.8.0]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dart-lang/setup-dart@6afc89df92d6eb3834022f73cd65adc8cdfcb92d # v1.8.1
+        with:
+          sdk: ${{ matrix.sdk }}
+
+      # Name the environment a witness run ran on: the dart SDK version and
+      # the runner image build.
+      - name: environment versions
+        shell: bash
+        run: |
+          echo "dart SDK: $(dart --version 2>&1)"
+          echo "runner image: ImageOS=${ImageOS:-unknown} ImageVersion=${ImageVersion:-unknown}"
+
+      # No green without a browser: the witness suite includes the browser
+      # lab's three Chrome DOM scenes, so a missing engine fails the job
+      # instead of earning a green with nothing proved - the honest skip
+      # stays a local-run behavior of the lab itself, while a CI image
+      # that lost its browsers is an environment drift this job must
+      # surface as red.
+      #
+      # Stable only: the lab skips every scene below Dart 3.13, where the
+      # channel refuses to arm without a transport ceiling ("every lab
+      # scene rides the channel"), so the floor entry skips them by
+      # design and stable is the entry that proves them - the same way
+      # the browser-lab job in dart.yml runs on stable alone.
+      - name: a system Chrome/Chromium on the runner image
+        if: matrix.sdk == 'stable'
+        shell: bash
+        run: |
+          found=""
+          for b in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$b" >/dev/null 2>&1; then
+              echo "$b: $("$b" --version 2>/dev/null || echo 'present')"
+              found="$b"
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "::error::no system Chrome/Chromium on the runner image - the three Chrome DOM scenes cannot prove anything without a real browser (treating that as green would fake the proof)."
+            exit 1
+          fi
+
+      # The formatter takes the package language version from the resolved
+      # package config; without it, it formats in the newest style.
+      - name: resolve packages
+        run: dart pub get
+
+      # Only the stable entry judges style: the floor entry measures
+      # function, and its older style must not reject the newest-style
+      # sources.
+      - name: format
+        if: matrix.sdk == 'stable'
+        run: dart format --output=none --set-exit-if-changed .
+
+      # --fatal-infos: an info-level analyzer note fails the run, not
+      # only warnings and errors.
+      - name: analyze
+        run: dart analyze --fatal-infos
+
+      # The comparison script judges its own logic first: the twelve
+      # synthetic cases below run against the same reader and judge the
+      # real verdict uses, so a broken script fails here before it can
+      # pass or fail any suite - including the leg-restricted expected
+      # lines (own leg, other leg, unexpected red there, prefix-free
+      # sameness across both legs).
+      - name: witness script selftest
+        run: dart run .github/witness/witness_check.dart --selftest
+
+      # The suite runs serialized (-j 1) as everywhere in this repository.
+      # The expanded reporter names failures in the log; the JSON file
+      # reporter records the same run's events, and the verdict step reads
+      # that file - the step that decides this job is the verdict step
+      # below, so the test step never fails the job on its own.
+      - name: test
+        id: test
+        continue-on-error: true
+        shell: bash
+        run: |
+          status=0
+          dart test -j 1 --reporter=expanded --file-reporter=json:"$RUNNER_TEMP/witness-tests.json" > "$RUNNER_TEMP/test_out.txt" 2>&1 || status=$?
+          tail -n 25 "$RUNNER_TEMP/test_out.txt" || true
+          exit "$status"
+
+      # A job stopped at its time limit never reaches the tail above, and
+      # the suite output lives in a file, so nothing would say which test
+      # was still running. When the test step did not succeed, its last
+      # lines ride as warning annotations, readable from the public API.
+      - name: suite tail when the test step did not succeed
+        if: always() && steps.test.outcome != 'success'
+        shell: bash
+        run: |
+          (tail -n 15 "$RUNNER_TEMP/test_out.txt" 2>/dev/null || true) | LC_ALL=C tr -cd '\11\12\40-\176' | while IFS= read -r line; do
+            echo "::warning title=suite tail::${line:0:200}"
+          done
+
+      # The green gate of this job, fail-closed: each of the three Chrome
+      # DOM scenes - the token-only bridge, the unpaired page, the
+      # preflight round trip - drove its page to its own dumped DOM. A
+      # skipped scene prints its named Skip reason but prints no LAB-RUN
+      # line for its evidence file, and a green with a skipped scene
+      # proves nothing: the gate names the scene and reads its skip
+      # reason out instead of passing.
+      #
+      # Stable only: below Dart 3.13 the channel refuses to arm without a
+      # transport ceiling, so the lab skips all its scenes there by a
+      # named reason and the floor entry has no Chrome evidence to
+      # demand - stable is the entry that proves the scenes, exactly as
+      # the browser-lab job in dart.yml runs on stable alone.
+      - name: the three Chrome DOM scenes ran
+        if: always() && matrix.sdk == 'stable'
+        shell: bash
+        run: |
+          gate=0
+          if [ ! -f "$RUNNER_TEMP/test_out.txt" ]; then
+            echo "::error::no test output file exists - the test step never produced a log, so no Chrome scene is proven to have run."
+            exit 1
+          fi
+          check_scene() {
+            scene_name="$1"
+            evidence="$2"
+            test_name="$3"
+            count="$( (grep -cE "^LAB-RUN: $evidence " "$RUNNER_TEMP/test_out.txt" || true) )"
+            count="${count:-0}"
+            if [ "$count" -ge 1 ]; then
+              echo "$scene_name: ran (its page DOM was captured)"
+            else
+              echo "::error::the $scene_name scene did not run (no LAB-RUN line for $evidence) - a green witness with a skipped scene proves nothing."
+              skip="$( (grep -A1 "$test_name" "$RUNNER_TEMP/test_out.txt" | sed -n 's/^  Skip: /its Skip reason: /p' | head -n 1) || true )"
+              if [ -n "$skip" ]; then
+                echo "::error::$skip"
+              else
+                echo "::error::no Skip line was printed for it - the scene never reached the reporter; see the test output above."
+              fi
+              gate=1
+            fi
+          }
+          check_scene "Chrome tokened DOM scene" "j121-scenario1-tokened-dom.txt" "the token scenario runs on a token-only bridge: the token is the only wire door, and the browser page cannot cross it (nothing is echoed)"
+          check_scene "Chrome unpaired DOM scene" "j121-scenario2-unpaired-dom.txt" "an unpaired page is refused: the browser sees no verdict while the wire carries the literal code"
+          check_scene "Chrome preflight DOM scene" "j121-scenario3-preflight-dom.txt" "the browser preflight round trip announces the token header and the echo carries the new name alone"
+          if [ "$gate" -ne 0 ]; then
+            exit 1
+          fi
+          echo "the gate holds: all three Chrome DOM scenes drove their pages."
+
+      # The one step that decides this job: the comparison script reads
+      # the recorded events, names every red, and compares the red set
+      # with witness-expected.txt when the checkout carries one. Its exit
+      # code is the job's verdict - green only when the run turned red
+      # exactly as expected. The matrix leg rides in as an environment
+      # variable, so a leg-restricted expected line (`@<leg> ...`) counts
+      # on its named leg alone and every other leg ignores it; the
+      # script text reads the variable at run time and carries no
+      # expression of its own.
+      - name: witness verdict
+        if: always()
+        shell: bash
+        env:
+          WITNESS_LEG: ${{ matrix.sdk }}
+        run: |
+          if [ -f witness-expected.txt ]; then
+            dart run .github/witness/witness_check.dart "$RUNNER_TEMP/witness-tests.json" witness-expected.txt --leg="$WITNESS_LEG"
+          else
+            dart run .github/witness/witness_check.dart "$RUNNER_TEMP/witness-tests.json"
+          fi

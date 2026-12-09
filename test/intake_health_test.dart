@@ -61,12 +61,16 @@ class _Rec extends BridgeTelemetry {
 LocalIntakeServer _server({
   required BridgeTelemetry telemetry,
   Future<CommandOutcome> Function()? handler,
+  // الافتراض null يعني ميزانية config الافتراضية — ومن يحتاج
+  // «بلا مهلة» يمرر الثابت المسماة صراحة
+  Duration? handlerTimeout,
 }) => LocalIntakeServer(
   telemetry: telemetry,
   correlationIdGenerator: _counterId,
   onCommand: (_) async =>
       handler == null ? const CommandOutcome(ok: true) : await handler(),
   protection: _openProtection(),
+  handlerTimeout: handlerTimeout,
 );
 
 String _post(String hostHeader, String body, [String extraHeaders = '']) =>
@@ -179,8 +183,8 @@ class _ExplodingMeasure extends BridgeTelemetry {
   }
 }
 
-/// مرصد يرمي مرة واحدة في أول info (سطر الإقلاع بعد أول bind ناجح)
-/// ثم يصمت — عطل خطوة إقلاع لا عطل ربط.
+// مرصد يرمي مرة واحدة في أول info (سطر الإقلاع بعد أول bind ناجح)
+// ثم يصمت — عطل خطوة إقلاع لا عطل ربط.
 class _ThrowsOnceOnInfo extends BridgeTelemetry {
   var throwsLeft = 1;
 
@@ -279,7 +283,7 @@ void main() {
   );
 
   test(
-    'repeated Origin or X-Portal-Token, even identical values: 400 duplicate_header',
+    'repeated Origin or X-Bridge-Token, even identical values: 400 duplicate_header',
     () async {
       final srv = _server(telemetry: const SilentTelemetry());
       await srv.start(preferredPort: 0);
@@ -287,7 +291,7 @@ void main() {
 
       final cases = <String, String>{
         'origin': 'Origin: https://a.example\r\nOrigin: https://a.example\r\n',
-        'x-portal-token': 'X-Portal-Token: T1\r\nX-Portal-Token: T1\r\n',
+        'x-portal-token': 'X-Bridge-Token: T1\r\nX-Bridge-Token: T1\r\n',
       };
       for (final entry in cases.entries) {
         final r = await _send(
@@ -312,7 +316,8 @@ void main() {
   );
 
   test(
-    'safety net: escaped exception returns 500 internal, server stays alive',
+    'a sink whose measure throws no longer reaches the safety net: the request '
+    'is answered by its handler and the throw is counted',
     () async {
       final telemetry = _ExplodingMeasure();
       final srv = _server(telemetry: telemetry);
@@ -321,8 +326,14 @@ void main() {
 
       telemetry.explodeOnHandle = true;
       final r = await _send(srv.port, _post('127.0.0.1:${srv.port}', _alive));
-      expect(r['status'], 500);
-      expect(r['body'], contains('internal'));
+      expect(
+        r['status'],
+        200,
+        reason:
+            'a throwing measure still runs the handler once and '
+            'returns its own answer - the throw never escapes to the safety net',
+      );
+      expect(srv.counters.telemetrySinkFailures, greaterThanOrEqualTo(1));
       telemetry.explodeOnHandle = false;
       final ok = await _send(srv.port, _post('127.0.0.1:${srv.port}', _alive));
       expect(
@@ -358,9 +369,9 @@ void main() {
     final p = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
     expect(p, greaterThan(0));
-    // The rejection must travel through the returned future: a caller
-    // attaching catchError to the result never sees a synchronous throw,
-    // because there is no result to attach it to.
+    // الرفض يجب أن يمر عبر المستقبل المرجَّع: من يعلّق catchError
+    // على النتيجة لا يرى رمياً متزامناً أبداً، إذ لا نتيجة أصلاً
+    // يعلّق إليها.
     Object? caught;
     final second = srv.start(preferredPort: 0).catchError((Object e) {
       caught = e;
@@ -644,8 +655,8 @@ void main() {
   );
 
   test(
-    'without a handlerTimeout a never-ending handler holds start() until the '
-    'drain settles',
+    'under the noHandlerTimeout constant a never-ending handler holds '
+    'start() until the drain settles',
     timeout: const Timeout(Duration(seconds: 20)),
     () async {
       final entered = Completer<void>();
@@ -657,6 +668,8 @@ void main() {
           await release.future;
           return const CommandOutcome(ok: true);
         },
+        // الثابت المسماة هي «بلا مهلة» — null صار طلب الافتراضية
+        handlerTimeout: LocalIntakeServer.noHandlerTimeout,
       );
       final p = await srv.start(preferredPort: 0);
 
@@ -685,9 +698,21 @@ void main() {
         order,
         isNot(contains('start')),
         reason:
-            'without a handlerTimeout the seat never frees, so stop() drains '
-            'forever and start() stays held until the handler settles - the '
-            'hold is documented, and a handler budget is the full remedy',
+            'under the no-deadline constant the seat never frees, so stop() '
+            'drains forever and start() stays held until the handler '
+            'settles - with the default budget the wait is bounded by the '
+            'orphan grace instead',
+      );
+      // الامتحان الفاصل: لو تصرف الثابت كميزانية قصيرة لتحرر المقعد
+      // عند ميزانيتها ولحق البدء قبل هذا السطر — فالبقاء محتجزاً بعد
+      // هامش واسع هو إثبات «بلا مهلة» الحقيقي
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(
+        order,
+        isNot(contains('start')),
+        reason:
+            'the hold persists well past any plausible budget break - the '
+            'constant really means no deadline, not a short one',
       );
 
       release.complete();
@@ -722,13 +747,12 @@ void main() {
     },
   );
 
-  test('a startup-step failure after bind closes the orphaned listener - '
-      'the fallback completes and the instance stays clean', () async {
+  test('a sink that throws on the listening line no longer fails the bind: '
+      'start keeps the preferred port and the throw is counted', () async {
     // احتلال منفذ ثم تحريره: رقم المنفذ الأول معروف حتما لا مخمَّن
     final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
-    final orphanPort = squat.port;
+    final preferred = squat.port;
     await squat.close();
-    // والبديل الحر كذلك: رقم من المنفذ 0 يُضم ثم يُحرَّر قبل المرور إليه
     final spareHolder = await ServerSocket.bind(
       InternetAddress.loopbackIPv4,
       0,
@@ -739,75 +763,41 @@ void main() {
     final rec = _ThrowsOnceOnInfo();
     final srv = _server(telemetry: rec);
     final port = await srv.start(
-      preferredPort: orphanPort,
+      preferredPort: preferred,
       fallbacks: [sparePort],
     );
+    expect(rec.throwsLeft, 0, reason: 'the sink really threw once');
     expect(
       port,
-      isNot(orphanPort),
+      preferred,
       reason:
-          'the preferred bind succeeded then a startup step failed - '
-          'start completed on the fallback',
+          'the listening line is guarded: the throw is dropped, '
+          'so the first bind stands and no fallback is needed',
     );
+    expect(srv.isListening, isTrue);
+    expect(srv.counters.telemetrySinkFailures, 1);
 
-    // المنفذ الأول مغلق فعلا: اتصال به يفشل
-    var orphanRefused = false;
-    try {
-      final leak = await Socket.connect(
-        InternetAddress.loopbackIPv4,
-        orphanPort,
-        timeout: const Duration(seconds: 3),
-      );
-      leak.destroy();
-    } on SocketException {
-      orphanRefused = true;
-    }
-    expect(
-      orphanRefused,
-      isTrue,
-      reason:
-          'the listener bound before the failure is closed - no orphan left '
-          'listening with no reference',
-    );
-
-    // والحالة سليمة: stop ثم start ثانية بلا StateError
     await srv.stop();
     final p2 = await srv.start(preferredPort: 0);
     expect(p2, greaterThan(0));
     await srv.stop();
   });
 
-  test('a telemetry crash after bind on the only candidate: start fails, '
-      'isListening false and port back to 0', () async {
+  test('a telemetry crash after bind on the only candidate no longer fails '
+      'start: the server listens there and the throw is counted', () async {
     final squat = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final candidate = squat.port;
     await squat.close();
 
     final rec = _ThrowsOnceOnInfo();
     final srv = _server(telemetry: rec);
-    await expectLater(
-      srv.start(preferredPort: candidate),
-      throwsA(isA<IntakeBindException>()),
-    );
-    expect(
-      rec.throwsLeft,
-      0,
-      reason:
-          'the crash really fired post-bind on the only candidate - had '
-          'the bind itself failed, the throwing step would never have run',
-    );
-    expect(
-      srv.isListening,
-      isFalse,
-      reason: 'no listener survives the post-bind failure',
-    );
-    expect(
-      srv.port,
-      0,
-      reason:
-          'a failed start must not leave the bound number behind - a stale '
-          'port points callers at a listener that no longer exists',
-    );
+    final port = await srv.start(preferredPort: candidate);
+    expect(rec.throwsLeft, 0, reason: 'the sink really threw post-bind');
+    expect(port, candidate);
+    expect(srv.isListening, isTrue);
+    expect(srv.port, candidate);
+    expect(srv.counters.telemetrySinkFailures, 1);
+    await srv.stop();
     // والحالة سليمة لبدء تالٍ: لا StateError يطارد
     final next = await srv.start(preferredPort: 0);
     expect(next, greaterThan(0));
@@ -815,15 +805,16 @@ void main() {
   });
 
   test(
-    'handlerTimeout: null waits for handler to finish — unchanged behavior',
+    'handlerTimeout: null selects the default budget and a fast handler '
+    'still completes',
     timeout: const Timeout(Duration(seconds: 20)),
     () async {
       final srv = LocalIntakeServer(
         telemetry: const SilentTelemetry(),
         correlationIdGenerator: _counterId,
         onCommand: (_) async {
-          // تأخير محاكاة خادم: البطء صناعة الشاهد — بلا هذه المهلة
-          // يثبت الفارق الذي يقيس عليه الاختبار مهلة null مقابل المحددة
+          // تأخير محاكاة خادم: البطء صناعة الشاهد — المعالج السريع
+          // تحت الميزانية الافتراضية يكمل ويُرد 200 كما كان
           await Future<void>.delayed(const Duration(milliseconds: 250));
           return const CommandOutcome(ok: true);
         },
@@ -835,7 +826,9 @@ void main() {
       expect(
         r['status'],
         200,
-        reason: 'no timeout: waiting behaves exactly as before',
+        reason:
+            'null selects the configured default budget (30s shipped) - a '
+            'handler finishing inside it is answered 200 unchanged',
       );
       await srv.stop();
     },
@@ -921,8 +914,10 @@ void main() {
         r['status'],
         500,
         reason:
-            'null يعني لا مهلة: رمي المعالج يمر بمساره الأصلي '
-            'لا يصير 504 handler_timeout',
+            'الميزانية لا تحول رمي المعالج نفسه TimeoutException إلى '
+            '504 handler_timeout — العلامة الخاصة للجسر وحدها تفعل، '
+            'والرمي يعود لمسار 500 العام سواء كانت الميزانية '
+            'الافتراضية أو صريحة',
       );
       expect(r['body'], contains('internal'));
       await srv.stop();

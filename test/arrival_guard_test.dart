@@ -259,10 +259,64 @@ void main() {
       },
     );
 
+    // الشرطان أعلاه لا يمسكان مسحاً كاملاً للنافذة في كل decide
+    // (مسحٌ أبطأ 415 ضعفاً يمرّ بهما): النصف الأول نفسه ينمو
+    // تربيعياً فتبقى النسبة تحت 3. هنا المقارنة بين حالتين ثابتتين
+    // بالكلفة نفسها لكل نداء إن كان التقليم O(1) مُطفأً: نافذة ممتلئة
+    // (60k طابع حي) مقابل نافذة شبه فارغة (60 طابعاً)، كلٌّ بعد تعبئة
+    // غير موقوتة، والوسيط من ثلاث جولات متناوبة. أي عمل يتناسب مع
+    // حجم النافذة يفجّر النسبة بآلاف الأضعاف، والضجيج لا يقارب ثمانية.
+    test('a full window costs no more per decide than a near-empty one', () {
+      const calls = 20_000;
+      const prefill = 60_000;
+      ArrivalFacts at(int ms, int i) => ArrivalFacts(
+        elapsedMs: ms,
+        fingerprint: 'fp-${i % 700}',
+        maxPerMinute: 1_000_000,
+        dupWindowMs: 50,
+        maxDupPerMinute: 3,
+      );
+      int timed(int stepMs) {
+        final g = ArrivalGuard();
+        for (var i = 0; i < prefill; i++) {
+          g.decide(at(i * stepMs, i));
+        }
+        final sw = Stopwatch()..start();
+        for (var i = prefill; i < prefill + calls; i++) {
+          g.decide(at(i * stepMs, i));
+        }
+        return sw.elapsedMicroseconds;
+      }
+
+      final dense = <int>[];
+      final sparse = <int>[];
+      for (var round = 0; round < 3; round++) {
+        dense.add(timed(1));
+        sparse.add(timed(1000));
+      }
+      dense.sort();
+      sparse.sort();
+      final d = dense[1];
+      final sp = sparse[1];
+      // ignore: avoid_print
+      print(
+        'BENCH-WINDOW dense-median=${d}us sparse-median=${sp}us '
+        'ratio=${(d / (sp == 0 ? 1 : sp)).toStringAsFixed(2)} '
+        'dense=$dense sparse=$sparse',
+      );
+      expect(
+        d,
+        lessThan(sp * 8 + 30_000),
+        reason:
+            'per-decide cost must not grow with the live window (60k '
+            'stamps vs 60): a full scan of the window is ~1000x here',
+      );
+    });
+
     test('determinism is correctness: decisions unchanged after rebuild', () {
       final g = stressed();
       // 700 بصمة × 5 جولات: كل بصمة ترى 4 تكرارات سابقة ضمن النافذة
-      // (stamps 700ms apart, window 60s) — fifth round per fingerprint
+      // (أختام متباعدة 700ms داخل نافذة 60s) — والخامس لكل بصمة
       // تتجاوز maxDupPerMinute=3 فتراجَع
       var reviews = 0;
       for (var i = 0; i < 700 * 5; i++) {

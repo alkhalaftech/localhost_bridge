@@ -1,0 +1,69 @@
+# A version-contract gate for the localhost_bridge package repository.
+# This file lives inside the package tree; the package root is the
+# repository root. It fails when the version line in pubspec.yaml
+# disagrees with the first "## x.y.z" heading in CHANGELOG.md, and - on
+# a v* tag push - when the pushed tag disagrees with that number too.
+# It runs on pull requests toward main and on v* tag pushes only: a
+# plain branch push (a development branch or main itself) matches
+# neither trigger, so no branch can turn red for this gate - the two
+# release moments it guards are the pull request that would merge a
+# wrong number and the tag that would publish one.
+# The action is pinned to a full commit SHA like every workflow here -
+# a supply-chain measure, so a moved tag cannot change what runs. The
+# workflow token is dropped to read-only: nothing here writes back.
+name: version-gate
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  version-match:
+    name: version matches the CHANGELOG heading
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: pubspec version, first CHANGELOG heading, and v* tag agree
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::version-gate: $1"
+            exit 1
+          }
+          for f in pubspec.yaml CHANGELOG.md; do
+            if [ ! -f "$f" ]; then
+              fail "the expected file '$f' is missing from the checkout - refusing to judge an incomplete file set."
+            fi
+          done
+          pubspec_version="$(sed -n 's/^version:[[:space:]]*\([^[:space:]]*\)[[:space:]]*$/\1/p' pubspec.yaml | head -n 1)"
+          changelog_line="$( (grep -m 1 -E '^## [0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md || true) )"
+          changelog_version="$(printf '%s\n' "$changelog_line" | sed -nE 's/^## ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1)"
+          if [ -z "$pubspec_version" ]; then
+            fail "no 'version:' line is readable in pubspec.yaml - a version the gate cannot read is a version it cannot bless."
+          fi
+          if [ -z "$changelog_version" ]; then
+            fail "no '## x.y.z' heading is readable in CHANGELOG.md."
+          fi
+          if [ "$pubspec_version" != "$changelog_version" ]; then
+            fail "pubspec.yaml version ($pubspec_version) does not match the first CHANGELOG.md heading ($changelog_version)."
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            tag_name="${GITHUB_REF_NAME:-}"
+            tag_version="${tag_name#v}"
+            if [ "$tag_version" != "$pubspec_version" ]; then
+              fail "the pushed tag ($tag_name) does not match the pubspec.yaml version ($pubspec_version)."
+            fi
+            echo "version-gate: pubspec.yaml = $pubspec_version; first CHANGELOG.md heading = $changelog_version; tag $tag_name matches - they agree."
+          else
+            echo "version-gate: pubspec.yaml = $pubspec_version; first CHANGELOG.md heading = $changelog_version - they agree."
+          fi
