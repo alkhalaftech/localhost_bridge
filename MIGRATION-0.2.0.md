@@ -42,8 +42,11 @@ it again; from one source that happens only after it sent 256 newer
 commands before retrying. When the global cap fills (4,096 entries),
 the oldest settled entry anywhere is evicted - so retries of other
 sources' old commands can execute again when many sources fill the cap.
-Both bounds refuse (`503 ledger_full`) only while every entry in the
-governing share is still running.
+Both bounds refuse (`503 ledger_full`) only while room was needed and
+no settled entry exists anywhere in the ledger to evict - a share
+whose entries are all still running does not refuse on its own: the
+ledger-wide pass evicts the oldest settled entry of another source and
+serves the new command.
 
 **What you change in your code:** usually nothing - retries become
 harmless reads of the stored reply. A workflow that intentionally

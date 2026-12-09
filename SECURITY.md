@@ -257,8 +257,12 @@ These are stated plainly so no host builds on a false assumption:
   oldest settled entry); from other sources it happens when other
   sources fill the global cap and the eviction reaches into their
   settled entries. Both bounds refuse (`503 ledger_full`) only while
-  every entry in the governing share is still running - the flood
-  cannot force the eviction of anything.
+  room was needed and no settled entry exists anywhere in the ledger
+  to evict - a share whose entries are all still running does not
+  refuse on its own: the ledger-wide pass evicts the oldest settled
+  entry of another source and serves the new command. A flood cannot
+  force the eviction of a running entry, and it cannot force a refusal
+  while any settled entry remains anywhere in the ledger.
 
 ### Availability
 
