@@ -14,6 +14,7 @@ import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
 
 const _portal = 'https://portal.example';
+const _stranger = 'https://stranger.example';
 const _evil = 'https://evil.example';
 
 /// The witness harness: an execution counter, a capture list, and a
@@ -642,4 +643,142 @@ void main() {
       await srv.stop().timeout(const Duration(seconds: 15));
     }
   });
+
+  test(
+    'a full running share with settled strangers evicts ledger-wide and serves the new command',
+    () async {
+      final h = _Harness();
+      // المقاعد مرفوعة كشاهد ledger_full القائم: بوابتا الانشغال والمقاعد
+      // لا تحكمان، فالحاكم هو حصة السجل والمصدر الغريب مسموح القبول حتى
+      // تدخل منتهياته السجل
+      final protection = IntakeProtection(telemetry: SilentTelemetry())
+        ..update(
+          policy: const OriginPolicy(
+            allowed: [_portal, _stranger],
+            listedPerOriginPerMinute: 0,
+          ),
+          token: generateBridgeToken(),
+        );
+      final srv = LocalIntakeServer(
+        telemetry: SilentTelemetry(),
+        protection: protection,
+        config: BridgeConfig(
+          maxSeatsPerOrigin: 320,
+          maxConcurrentRequests: 320,
+        ),
+        onCommand: (cmd) async {
+          h.captured.add(cmd);
+          h._pumpCaptureWatchers();
+          // العدّ قبل فرع البوابات كما في حامل الشهود: النداء المعلّق
+          // على بوابة بلغ المعالج فعلاً فهو تنفيذ واقع يُحصى كغيره
+          h.executed++;
+          h.executedCids.add(cmd.correlationId);
+          if (h.gates.isNotEmpty) {
+            return h.gates.removeAt(0).future;
+          }
+          return CommandOutcome(ok: true, data: {'cid': cmd.correlationId});
+        },
+      );
+      final port = await srv.start(preferredPort: 0);
+      final client = _client(maxPerHost: 300);
+      try {
+        // منتهيات الغريب: الأقدم منها ضحية الطرد الكلي المرتقبة والأحدث
+        // يبقى شاهداً على بقاء من خلفه في الترتيب
+        final (earlyRes, _) = await _send(
+          client,
+          port,
+          cid: 'stranger-early',
+          body: 'stranger-a',
+          origin: _stranger,
+        );
+        expect(earlyRes.statusCode, 200);
+        final (lateRes, _) = await _send(
+          client,
+          port,
+          cid: 'stranger-late',
+          body: 'stranger-b',
+          origin: _stranger,
+        );
+        expect(lateRes.statusCode, 200);
+        // حصة الأول كلها جارية: 256 بوابات مسلحة ومداخلها جارية في
+        // السجل فلا منتهٍ من مصدره يُطرد
+        h.armGates(256);
+        final flights = <Future<(HttpClientResponse, String)>>[
+          for (var i = 1; i <= 256; i++)
+            _send(client, port, cid: 'pinned$i', body: 'held-$i'),
+        ];
+        // حاجز حتمي: الـ256 كلها في المعالج ومداخلها جارية قبل الأمر
+        // الجديد — لا نوم ولا اعتماد على سرعة المشغل
+        await h.waitCaptured(256);
+        // الأمر الجديد من الأول: حصته كلها جارية والمنتهيات لغيره في
+        // السجل — فرع الحصة يعجز فيطرد الفرعُ الكلي أقدم منتهٍ لغيره
+        // ويُخدم الأمر، لا 503 ولا ledger_full
+        final (freshRes, freshBody) = await _send(
+          client,
+          port,
+          cid: 'fresh-corner',
+          body: 'fresh',
+        );
+        expect(
+          freshRes.statusCode,
+          200,
+          reason:
+              'the share is all running yet the command is served - '
+              'the ledger-wide pass evicts the oldest settled stranger',
+        );
+        expect(
+          freshBody.contains('ledger_full'),
+          isFalse,
+          reason: 'settled strangers exist to evict - no refusal',
+        );
+        // الطرد فعلي لا مجرد سعة: إعادة أقدم منتهٍ للغريب تنفذ ثانية
+        // لأن مدخله طُرد، وإعادة أحدث منتهٍ تقرأ المخزن بلا تنفيذ
+        final (earlyRetryRes, _) = await _send(
+          client,
+          port,
+          cid: 'stranger-early',
+          body: 'stranger-a',
+          origin: _stranger,
+        );
+        expect(earlyRetryRes.statusCode, 200);
+        expect(
+          h.executedCids.where((c) => c == 'stranger-early').length,
+          2,
+          reason:
+              'the evicted oldest settled entry of another source '
+              'runs again - the eviction really happened',
+        );
+        final (lateRetryRes, _) = await _send(
+          client,
+          port,
+          cid: 'stranger-late',
+          body: 'stranger-b',
+          origin: _stranger,
+        );
+        expect(lateRetryRes.statusCode, 200);
+        expect(
+          h.executedCids.where((c) => c == 'stranger-late').length,
+          1,
+          reason:
+              'the newer settled stranger stays stored and replays '
+              'verbatim - the ledger-wide pass takes the oldest alone',
+        );
+        h.completeAllGates();
+        for (final flight in flights) {
+          final (res, _) = await flight;
+          expect(res.statusCode, 200);
+        }
+        expect(
+          h.executed,
+          258,
+          reason:
+              '256 pinned + the fresh command '
+              '+ the evicted stranger retry',
+        );
+      } finally {
+        client.close(force: true);
+        await srv.stop().timeout(const Duration(seconds: 15));
+      }
+    },
+  );
 }
