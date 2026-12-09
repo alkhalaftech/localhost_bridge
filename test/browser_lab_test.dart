@@ -2399,6 +2399,336 @@ async function verifyFrameSig(sigValue, frameNumber, frameText) {
     },
   );
 
+  // صفحة المشهد المقترن المتدفق: تقترن بالرمز المعروض ثم تطلب أمراً
+  // بتدفق من الجسر الحقيقي ثم تتحقق من كل إطار — توقيعه فوق بايتاته
+  // وترقيمه المتصل من 1 وإطارها الختامي — وتطبع عدد الإطارات المتحقَّق
+  // منها علامةً تُقرأ من الـDOM كما تُقرأ بقية علامات المختبر
+  String pairedStreamPageOf({required int bridgePort, required String code}) =>
+      '''
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>localhost_bridge paired stream lab</title></head>
+<body>
+<pre id="lab-results"></pre>
+<script>
+'use strict';
+const BRIDGE = 'http://127.0.0.1:$bridgePort';
+const PAIRING_CODE = '$code';
+const CID = 'lab-sstream-1';
+const results = document.getElementById('lab-results');
+const marks = [];
+function mark(line) { marks.push(line); results.textContent += line + '\\n'; }
+
+// حد إحباط كل جلب كما في صفحة المختبر الرئيسة: نداء معلّق يُجهض بحدّ
+// قصير ويكتب علامته المسمّاة بدل تجميد القصة كلها
+const FETCH_LIMIT_MS = 5000;
+async function boundedFetch(url, init) {
+  const controller = new AbortController();
+  const timer = setTimeout(function () { controller.abort(); }, FETCH_LIMIT_MS);
+  try {
+    return await fetch(url, Object.assign({}, init, {signal: controller.signal}));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// توقيع إثبات الطلب بنفس طريقة التصميم حرفا: HMAC-SHA-256 عبر WebCrypto
+// فوق canonical = "v1\\n<pairingId>\\n<stamp>\\n<method>\\n<path>\\n<cid>\\n<sha256(body)>" —
+// سطر الجسم الأخير يربط التوقيع ببايتات الجسم المرسلة بعينها
+async function signProof(tokenHex, pairingId, body) {
+  const stamp = Date.now();
+  const bodyDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(body));
+  const bodyHex = Array.from(new Uint8Array(bodyDigest))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  const canonical = 'v1\\n' + pairingId + '\\n' + stamp + '\\n' +
+                    'POST\\n/\\n' + CID + '\\n' + bodyHex;
+  const keyBytes = new Uint8Array(
+      tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  const sig = await crypto.subtle.sign(
+      'HMAC', key, new TextEncoder().encode(canonical));
+  const sigHex = Array.from(new Uint8Array(sig))
+      .map(b => b.toString(16).padStart(2, '0')).join('');
+  return pairingId + '.' + stamp + '.' + sigHex;
+}
+
+// تحقق إطار التدفق بWebCrypto بمفتاح الاقتران المفكوك: نص r1-frame
+// برقم الإطار المتوقع فوق بايتات الجزء الموقَّع — الرقم المتصل من 1
+// مرتبطٌ بالتوقيع ذاته، فالفجوة في الترقيم والتوقيع الخاطئ يفشلان
+// الفحص معاً
+async function verifyFrameSig(tokenHex, pairingId, sigValue, frameNumber, frameText) {
+  const dot = sigValue.indexOf('.');
+  if (dot <= 0) return false;
+  if (sigValue.slice(0, dot) !== pairingId) return false;
+  const sigBytes = new Uint8Array(
+      sigValue.slice(dot + 1).match(/.{2}/g).map(h => parseInt(h, 16)));
+  const frameDigest = await crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(frameText));
+  const canonical = 'r1-frame\\n' + pairingId + '\\n' + CID + '\\n' +
+      frameNumber + '\\n' +
+      Array.from(new Uint8Array(frameDigest))
+          .map(b => b.toString(16).padStart(2, '0')).join('');
+  const keyBytes = new Uint8Array(
+      tokenHex.match(/.{2}/g).map(h => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey(
+      'raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
+  return crypto.subtle.verify(
+      'HMAC', key, sigBytes, new TextEncoder().encode(canonical));
+}
+
+(async () => {
+  mark('LAB-SSTREAM-PAGE:' + location.origin);
+  // مثبّت الزمن الافتراضي كما في مشهدَي القناة: الجلب المعلق يمسك
+  // الساعة حتى تعبر علامات القصة فتُلتقط الـDOMُ بعد كلها
+  const waiter = fetch('/stream-wait').catch(function () {});
+  try {
+    // الاقتران بالرمز المعروض على قصته القائمة: 202 أولاً ثم التوكن
+    // على الإعادة المحدودة
+    let pairRes = await boundedFetch(BRIDGE + '/pair', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({pairingCode: PAIRING_CODE}),
+    });
+    let pairBody = await pairRes.json().catch(() => null);
+    if (pairRes.status === 202 && pairBody && pairBody.pending === true) {
+      mark('LAB-SSTREAM-PAIR-PENDING:202');
+      for (let attempt = 1;
+           attempt <= 5 && pairRes.status === 202;
+           attempt++) {
+        await sleepMs(250);
+        pairRes = await boundedFetch(BRIDGE + '/pair', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({pairingCode: PAIRING_CODE}),
+        });
+        pairBody = await pairRes.json().catch(() => null);
+      }
+    }
+    if (!(pairRes.status === 200 && pairBody && pairBody.token)) {
+      mark('LAB-SSTREAM-PAIR-UNRESOLVED:' + pairRes.status);
+      await fetch('/stream-done').catch(function () {});
+      return;
+    }
+    mark('LAB-SSTREAM-PAIR-RESOLVED:200');
+    // الأمر المقترن المتدفق: الإثبات يوقّع بايتات جسمه بعينها،
+    // والتدفق يُطلب بترويسته والمعرف بترويسته
+    const body = '["BROWSER-STREAM"]';
+    const proof = await signProof(pairBody.token, pairBody.pairingId, body);
+    const res = await boundedFetch(BRIDGE, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bridge-Pairing': proof,
+        'X-Bridge-Stream': 'events',
+        'X-Correlation-Id': CID,
+      },
+      body: body,
+    });
+    mark('LAB-SSTREAM-CTYPE:' + res.headers.get('content-type'));
+    // القراءة بfetch وقارئ الجسم: EventSource يسقط أسطر التعليق فلا
+    // يصل حامل التوقيع إلى قارئ يتحقق به
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let text = '';
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      text += dec.decode(chunk.value, {stream: true});
+    }
+    const blocks = text.split('\\n\\n').filter(function (b) {
+      return b.trim() !== '';
+    });
+    // التحقق إطاراً إطاراً: الإطار ذو الترتيب i يحمل الرقم i+1 في
+    // توقيعه حصراً — متصلٌ من 1 بلا فجوات، والنتيجة الموقَّعة آخرها
+    // وإلا فالتدفق مقطوع لا تام
+    let verified = 0;
+    let allVerified = blocks.length > 0;
+    let finalVerifiedResult = false;
+    for (let i = 0; i < blocks.length; i++) {
+      const frameNo = i + 1;
+      const lines = blocks[i].split('\\n');
+      const sigLine = lines.find(function (l) {
+        return l.startsWith(': xbs ');
+      });
+      if (!sigLine) {
+        allVerified = false;
+        mark('LAB-SSTREAM-FRAME:' + frameNo + ':unsigned');
+        continue;
+      }
+      const signedPart = blocks[i].substring(0, blocks[i].indexOf(': xbs '));
+      const ok = await verifyFrameSig(
+          pairBody.token, pairBody.pairingId,
+          sigLine.slice(': xbs '.length), frameNo, signedPart);
+      if (!ok) {
+        allVerified = false;
+        mark('LAB-SSTREAM-FRAME:' + frameNo + ':bad-signature');
+        continue;
+      }
+      const evLine = lines.find(function (l) {
+        return l.startsWith('event: ');
+      });
+      const ev = evLine ? evLine.slice(7) : 'no-event';
+      mark('LAB-SSTREAM-FRAME:' + frameNo + ':' + ev);
+      verified++;
+      if (ev === 'result') finalVerifiedResult = true;
+    }
+    mark('LAB-STREAM-FRAMES:' + verified);
+    if (!finalVerifiedResult) {
+      mark('LAB-SSTREAM-CUT:failure');
+    } else if (allVerified) {
+      mark('LAB-SSTREAM-COMPLETE:verified');
+    } else {
+      mark('LAB-SSTREAM-COMPLETE:bad-signature');
+    }
+  } catch (browserError) {
+    mark('LAB-SSTREAM:THREW');
+  }
+  // إعلان نهاية القصة يحرر المعين فيقع load بعد علاماتها كلها
+  await fetch('/stream-done').catch(function () {});
+  await waiter;
+  mark('LAB-SSTREAM-END');
+})();
+</script>
+</body>
+</html>
+''';
+
+  // المشهد المقترن المتدفق على الجسر الحقيقي: جسر LocalIntakeServer
+  // حقيقي بخيار التدفق مسلّحاً والاقتران مسلّحاً — بلا اقتران لا توقيع
+  // لإطار (معرف الاقتران شرط التوقيع) فيقيس المشهد المسار الموقَّع
+  // كله من داخل متصفح فعلي
+  scene('a paired streamed command is verified frame by frame on the real '
+      'bridge', () async {
+    final token = generateBridgeToken();
+    final pageServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(pageServer.close);
+    final pageOrigin = 'http://127.0.0.1:${pageServer.port}';
+    final protection = IntakeProtection(telemetry: _RecordingTelemetry());
+    protection.update(
+      policy: OriginPolicy(allowed: [pageOrigin], requireOriginWithToken: true),
+      token: token,
+    );
+    protection.enablePairing(onPairingRequest: (request) async => true);
+    final bridge = LocalIntakeServer(
+      onCommand: (cmd) async {
+        // تقدّمان ثم النتيجة: ثلاثة إطارات مرقمة 1,2,3 والختامي
+        // هو الثالث — العدد نفسه الذي تطبعه الصفحة علامة العدّ
+        cmd.progress?.call({'step': 1});
+        cmd.progress?.call({'step': 2});
+        return const CommandOutcome(ok: true, data: {'echo': true});
+      },
+      telemetry: const SilentTelemetry(),
+      correlationIdGenerator: _labCorrelationId,
+      protection: protection,
+      config: const BridgeConfig(allowStreamingReplies: true),
+    );
+    final bridgePort = await bridge.start(preferredPort: 0);
+    addTearDown(bridge.stop);
+    addTearDown(protection.dispose);
+    final offer = protection.startPairing();
+    final html = pairedStreamPageOf(bridgePort: bridgePort, code: offer.code);
+    final storyDone = Completer<void>();
+    pageServer.listen((request) async {
+      if (request.uri.path == '/stream-wait') {
+        // مثبّت الزمن الافتراضي كما في مشهدَي القناة: الجلب المعلق
+        // يمسك الساعة حتى تعبر علامات القصة (أو مهلة حقيقية تحررها
+        // فالفشل صادق لا معلق)
+        try {
+          await storyDone.future.timeout(const Duration(seconds: 20));
+        } on TimeoutException {
+          // القصة لم تعلن نهايتها: حرر الجلب ليكمل المتصفح بالفشل
+        }
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"waited":true}');
+        await request.response.close();
+        return;
+      }
+      if (request.uri.path == '/stream-done') {
+        if (!storyDone.isCompleted) storyDone.complete();
+        request.response.headers.contentType = ContentType.json;
+        request.response.write('{"done":true}');
+        await request.response.close();
+        return;
+      }
+      if (request.uri.path != '/') {
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+        return;
+      }
+      request.response.headers.contentType = ContentType.html;
+      request.response.write(html);
+      await request.response.close();
+    }, onError: (Object error) => pageListenerErrors.add(error));
+    final dom = _flat(
+      await _dumpDom(
+        'http://127.0.0.1:${pageServer.port}/',
+        'j18-paired-stream-dom.txt',
+        virtualTimeBudgetMs: 60000,
+      ),
+    );
+    expect(
+      dom,
+      contains('LAB-SSTREAM-PAIR-RESOLVED:200\n'),
+      reason:
+          'the page paired with the displayed code and holds its '
+          'token for the signed command',
+    );
+    expect(
+      dom,
+      contains('LAB-SSTREAM-CTYPE:text/event-stream\n'),
+      reason:
+          'the opted-in paired command reads the streaming media type '
+          'on the real bridge',
+    );
+    final frameMarks = RegExp(
+      '^LAB-SSTREAM-FRAME:[0-9]+:.*\$',
+      multiLine: true,
+    ).allMatches(dom).map((m) => m.group(0)!).toList();
+    expect(
+      frameMarks,
+      [
+        'LAB-SSTREAM-FRAME:1:progress',
+        'LAB-SSTREAM-FRAME:2:progress',
+        'LAB-SSTREAM-FRAME:3:result',
+      ],
+      reason:
+          'three frames, each verified against its own signature and '
+          'its contiguous number from 1 - an unverified frame carries '
+          'its unsigned or bad-signature mark in this list instead',
+    );
+    expect(
+      dom,
+      contains('LAB-STREAM-FRAMES:3\n'),
+      reason:
+          'the verified-frame count mark reads from the DOM like every '
+          'lab mark - two progress frames and the final result frame',
+    );
+    expect(
+      dom,
+      contains('LAB-SSTREAM-COMPLETE:verified\n'),
+      reason:
+          'every frame verified and the final signed frame seen - '
+          'the paired stream is accepted, not assumed',
+    );
+    expect(
+      dom,
+      isNot(
+        anyOf(
+          contains('LAB-SSTREAM:THREW\n'),
+          contains('LAB-SSTREAM-CUT:failure\n'),
+          contains('LAB-SSTREAM-COMPLETE:bad-signature\n'),
+        ),
+      ),
+      reason:
+          'the story never threw, never read a cut stream, and no '
+          'frame failed verification (the newlines anchor the verdict '
+          'lines, not the page source)',
+    );
+  });
+
   scene('ws://127.0.0.1 from a real page: the handshake upgrades through the '
       'origin gates, the first message authenticates, and the command reply '
       'crosses the channel', () async {
