@@ -1789,7 +1789,7 @@ class IntakeProtection {
   /// (an entry could stay young by the monotonic read while its stamp
   /// went stale by the wall, or the reverse), so both sides now read
   /// this same clock. Production passes nothing and reads the real wall
-  /// clock; tests inject [nowMs] and drive the jumps deterministically.
+  /// clock; tests inject [_wallMs] and drive the jumps deterministically.
   int _wallEpochMs() =>
       _wallMs?.call() ?? DateTime.now().millisecondsSinceEpoch;
 
