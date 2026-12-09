@@ -356,8 +356,11 @@ class BridgeConfig {
   /// share (256 live entries) evicts that source's oldest settled entry,
   /// a full global cap (4,096) evicts the ledger-wide oldest settled
   /// entry, and a running entry is never evicted - `503 ledger_full`
-  /// answers only while every entry in the share (or the ledger) is
-  /// still running, bounded in practice by the seat caps. Entries live
+  /// answers only when a bound needed room and no settled entry exists
+  /// anywhere in the ledger to evict (a share whose entries are all
+  /// running does not refuse on its own: the ledger-wide pass evicts the
+  /// oldest settled entry of another source and serves the new command),
+  /// bounded in practice by the seat caps. Entries live
   /// 10 minutes on a monotonic clock - fixed, independent of
   /// `handlerTimeout` (the retry decision belongs to the client's own
   /// timeout, and `noHandlerTimeout` changes nothing here);

@@ -15,7 +15,9 @@
   evicts the oldest settled entry anywhere, and the stated cost is real -
   a retry of a command whose entry was evicted executes it again (from
   the same source after 256 newer commands, from other sources when other
-  sources fill the global cap). Entries live ten minutes on the
+  sources fill the global cap - or when a single source's whole share is
+  still running and the ledger-wide pass evicts their oldest settled
+  entry to serve the new command). Entries live ten minutes on the
   ledger's own monotonic clock - independent of the wall clock - and
   the pairing
   replay memory is a separate memory that refuses past its own cap
