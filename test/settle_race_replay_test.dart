@@ -8,7 +8,9 @@
 // تكون المعادة إن قُرئ جسمها أسرع، والنسختان مربوطتان بالجسم نفسه
 // فالأثر واحد: 200 واحدة بالضبط ورفض إعادة واحدة بالضبط والعمل
 // مرة واحدة. والمضادة: توقيعان مختلفان داخل النافذة نفسها يُخدمان
-// معاً.
+// معاً. وثالثُها يمسك زاوية السعة: مفتاحُ السباق المسجل في فيضان
+// آخر خانة (المخزن الرئيسي ممتلئ) يساوي المسجل في الرئيسي — فحصُ
+// التسوية يقرأ المخزنين وإلا تنفذ النسختان.
 import 'dart:convert';
 import 'dart:io';
 
@@ -21,24 +23,29 @@ const _t64 = 'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
 const _origin = 'https://portal.example';
 const _body = '["CMD"]';
 
+String _bodySha(String body) => hexEncode(sha256(utf8.encode(body)));
+final _blankBodySha = _bodySha('');
+
 // توقيع الصفحة حرفاً: الطابع من ساعة الجدار الحقيقية والصيغة
 // المتسلسلة ترتبط بالمعرف والطابع والطريقة والمسار وSHA-256 الجسم
 String _sign({
   required String token,
   required String pairingId,
   required String correlationId,
+  String body = _body,
+  int? stamp,
 }) {
-  final stamp = DateTime.now().millisecondsSinceEpoch;
-  final bodySha = hexEncode(sha256(utf8.encode(_body)));
+  final stampMs = stamp ?? DateTime.now().millisecondsSinceEpoch;
+  final bodySha = _bodySha(body);
   final canonical =
-      'v1\n$pairingId\n$stamp\nPOST\n/\n'
+      'v1\n$pairingId\n$stampMs\nPOST\n/\n'
       '$correlationId\n$bodySha';
   final keyBytes = [
     for (var i = 0; i + 1 < token.length; i += 2)
       int.parse(token.substring(i, i + 2), radix: 16),
   ];
   final signature = hexEncode(hmacSha256(keyBytes, utf8.encode(canonical)));
-  return '$pairingId.$stamp.$signature';
+  return '$pairingId.$stampMs.$signature';
 }
 
 Future<(IntakeProtection, String, String)> _paired() async {
@@ -60,6 +67,33 @@ Future<(IntakeProtection, String, String)> _paired() async {
     throw StateError('witness setup failed: ${out.rejection?.code}');
   }
   return (protection, out.token!, out.pairingId!);
+}
+
+/// Several paired origins over ONE protection - one replay cache and
+/// one overflow store behind them all.
+Future<(IntakeProtection, List<(String, String)>)> _pairedPool(
+  int count,
+) async {
+  final protection = IntakeProtection(telemetry: SilentTelemetry())
+    ..update(
+      policy: const OriginPolicy(
+        allowed: [_origin],
+        requireOriginWithToken: true,
+        listedPerOriginPerMinute: 0,
+      ),
+      token: _t64,
+    )
+    ..enablePairing(onPairingRequest: (r) => true);
+  final members = <(String, String)>[];
+  for (var i = 0; i < count; i++) {
+    final offer = protection.startPairing();
+    final out = await protection.pair(origin: _origin, code: offer.code);
+    if (out.rejection != null || out.token == null || out.pairingId == null) {
+      throw StateError('witness setup failed: ${out.rejection?.code}');
+    }
+    members.add((out.token!, out.pairingId!));
+  }
+  return (protection, members);
 }
 
 Future<(int, Map<String, Object?>)> _post(
@@ -232,4 +266,114 @@ void main() {
       reason: 'two legitimate proofs inside the same window execute twice',
     );
   });
+
+  test(
+    'a raced key registered in the overflow store at the cap still flips the twin into pair_signature_replay',
+    () async {
+      final (pr, members) = await _pairedPool(5);
+      var executions = 0;
+      final srv = LocalIntakeServer(
+        telemetry: SilentTelemetry(),
+        protection: pr,
+        onCommand: (cmd) async {
+          executions++;
+          return const CommandOutcome(ok: true);
+        },
+      );
+      final port = await srv.start(preferredPort: 0);
+      addTearDown(() async {
+        pr.dispose();
+        await srv.stop();
+      });
+      // الإثبات الأسير نفسه للنسختين على اقتران خامس حرة الحصة
+      final (raceToken, racePairingId) = members[4];
+      final proof = _sign(
+        token: raceToken,
+        pairingId: racePairingId,
+        correlationId: 'cid-overflow-race',
+      );
+      // النسختان محبوستان قبل تسويتهما ببوابة القراءة الحتمية: كل
+      // ترويسة وصلت وبايتتها الأولى عبرت فاعبر الإسقاط قبل الامتلاء
+      // والحكم منتحل حتى اكتمال البايتات
+      final holders = <(HttpClient, HttpClientRequest)>[];
+      for (var i = 0; i < 2; i++) {
+        final holder = HttpClient();
+        final held = await holder.openUrl(
+          'POST',
+          Uri.parse('http://127.0.0.1:$port/'),
+        );
+        held.headers.set('Origin', _origin);
+        held.headers.set('X-Bridge-Pairing', proof);
+        held.headers.set('X-Correlation-Id', 'cid-overflow-race');
+        held.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+        held.contentLength = _body.length;
+        held.add(utf8.encode(_body.substring(0, 1)));
+        await held.flush();
+        holders.add((holder, held));
+      }
+      // الملء: أربع حصص اقتران × 1,024 = 4,096 إثباتاً مسوّى فريداً —
+      // الرئيسي يبلغ سقفه والنسختان ما زالتا محبوستين غير مسوّتين
+      final stampBase = DateTime.now().millisecondsSinceEpoch;
+      for (var i = 0; i < 4096; i++) {
+        final (fillToken, fillPairingId) = members[i % 4];
+        final entry = await pr.admit(
+          origin: _origin,
+          pairingProof: _sign(
+            token: fillToken,
+            pairingId: fillPairingId,
+            correlationId: 'fill$i',
+            body: '',
+            stamp: stampBase + i,
+          ),
+          proofBodySha256: _blankBodySha,
+          correlationId: 'fill$i',
+        );
+        entry.settle();
+        expect(entry.rejection, isNull, reason: 'filler $i is accepted');
+      }
+      // النسخة المعادة تُفرَّج أولاً: تسوى على مفتاح غير مسجل فيسجل
+      // في فيضان آخر خانة (الرئيسي ممتلئ) وتُخدم ويحسب العمل
+      final (bHolder, bHeld) = holders[1];
+      bHeld.add(utf8.encode(_body.substring(1)));
+      final bRes = await bHeld.close();
+      final bText = await bRes.transform(utf8.decoder).join();
+      expect(
+        bRes.statusCode,
+        200,
+        reason:
+            'the resend settles while the main store is full - its key '
+            'registers in the overflow store and it is served',
+      );
+      expect(jsonDecode(bText)['ok'], isTrue);
+      // النسخة الأصلية تُفرَّج بعده: تسوى على مفتاح مسجل في الفيضان —
+      // فحص التسوية يقرأ الفيضان مع الرئيسي فتنقلب رفض الإعادة
+      final (aHolder, aHeld) = holders[0];
+      aHeld.add(utf8.encode(_body.substring(1)));
+      final aRes = await aHeld.close();
+      final aText = await aRes.transform(utf8.decoder).join();
+      aHolder.close(force: true);
+      bHolder.close(force: true);
+      final statuses = [bRes.statusCode, aRes.statusCode]..sort();
+      expect(
+        statuses,
+        [200, 403],
+        reason:
+            'the overflow-registered key refuses the twin exactly like '
+            'a main-store key - both stores answer the settle re-check',
+      );
+      expect(
+        (jsonDecode(aText) as Map<String, Object?>)['error'],
+        'pair_signature_replay',
+        reason: 'the refusal is the standing replay code of the live state',
+      );
+      expect(
+        executions,
+        1,
+        reason:
+            'the work runs exactly once - removing the overflow read '
+            'from the settle re-check would serve both copies and run '
+            'the work twice, which is the defect this witness pins',
+      );
+    },
+  );
 }
