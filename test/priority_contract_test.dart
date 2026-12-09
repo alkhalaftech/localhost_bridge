@@ -1,4 +1,4 @@
-// Priority contract witnesses (highest priority): table-driven CORS matrix,
+// شاهد عقد الأولويات (الأعلى أولوية): مصفوفة CORS جدولية،
 // القفل الذي لا يحجب المدرج، الأسرار في السجلات، والضرب العشوائي
 // المقيد بعقد عدم التسريب. منافذ عشوائية (0) في كل خادم جديد.
 import 'dart:async';
@@ -861,7 +861,7 @@ void main() {
         );
         expect(unknown['status'], 400);
         expect(bodyJson(unknown)['error'], 'unsupported_payload_shape');
-        // single values are raw text commands by contract
+        // القيم المفردة أوامر نص خام بعقد السلك
         final number = await _talk(
           port,
           _post(port, 'https://a.example', body: '123'),

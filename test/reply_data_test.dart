@@ -1,10 +1,10 @@
-// CommandOutcome.data - the reply-data channel back to the page under the
-// internal size cap. The success reply carries the data field; over the
-// cap the whole result is refused with the registered 413 code (counted
-// at the single reply exit), a failed outcome carries the error contract
-// and never data, and a null data keeps the wire byte-identical to the
-// pre-0.2.0 reply. The exact cap value is pinned here by name of its
-// effect: at-cap rides, one byte over refuses.
+// ‏CommandOutcome.data — قناة بيانات الرد إلى الصفحة تحت السقف
+// الداخلي للحجم. رد النجاح يحمل حقل البيانات؛ وفوق السقف تُرفض
+// النتيجة كلها برمز 413 المسجل (معدوداً عند مخرج الرد الواحد)،
+// والنتيجة الفاشلة تحمل عقد الخطأ ولا بيانات أبداً، والبيانات
+// الخالية تُبقي السلك مطابقاً بايتاً بايتاً لرد ما قبل 0.2.0.
+// وقيمة السقف بعينها مثبتة هنا باسم أثرها: عند السقف تعبر،
+// وبايتة واحدة فوقه تُرفض.
 import 'dart:convert';
 import 'dart:io';
 
@@ -95,8 +95,8 @@ void main() {
 
   test('the cap is exact: data of exactly the cap bytes rides, one byte '
       'over refuses', () async {
-    // 65534 ASCII chars encode (with the two JSON quotes) to exactly
-    // 65536 bytes - the internal cap itself; 65535 chars is one over.
+    // ‏65534 محرف ASCII يترمز (مع علامتَي اقتباس JSON) إلى 65536
+    // بايتة بالضبط — السقف الداخلي نفسه؛ و65535 محرفاً بايتة فوقه.
     final runs = <String>[];
     final atCap = _server(CommandOutcome(ok: true, data: 'a' * 65_534), runs);
     final portAt = await atCap.start(preferredPort: 0);

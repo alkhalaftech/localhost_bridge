@@ -171,7 +171,7 @@ class _Link {
       socket.add(utf8.encode('B'));
       await socket.flush();
     } on Object {
-      // already dead - fine
+      // ميت سلفاً — لا بأس
     }
   }
 
@@ -276,7 +276,7 @@ Future<int> _runBlock({
 
 void main() {
   setUp(() {
-    // a fresh clock cell per test so no test inherits another's advance
+    // خلية ساعة جديدة لكل اختبار فلا يرث اختبارٌ تقديمَ اختبار آخر
     _clockMs[0] = 0;
   });
 
@@ -340,9 +340,8 @@ void main() {
         ),
         sink: allLinks,
       );
-      // the busy block last: fill all sixteen seats with handlers that
-      // entered but never finish, then every incomplete body lands on
-      // the busy gate
+      // كتلة الانشغال أخيراً: املأ المقاعد الستة عشر كلها بمعالجات
+      // دخلت ولا تُكمل، فيهبط كل جسم ناقص على بوابة الانشغال
       for (var i = 0; i < 16; i++) {
         holders.add(_post(srv.port, origin: 'https://portal.example'));
       }
@@ -385,9 +384,9 @@ void main() {
 
   test('stop over 50 stuck incomplete declared bodies returns inside two '
       'seconds and every hanger is dead after it', () async {
-    // the default request timeout (30s) puts the detached drain window
-    // at its 2s patience cap, so the hangers are held by the drain and
-    // cannot be cut early while stop is measured
+    // مهلة الطلب الافتراضية (30 ثانية) تجعل نافذة التصريف المنفصلة
+    // عند سقف صبرها ثانيتين، فالمعلّقون محبوسون في التصريف ولا
+    // يُقطعون مبكراً أثناء قياس stop
     final srv = await _startServer(
       protection: _allowlist(),
       requestTimeout: null,
@@ -430,8 +429,8 @@ void main() {
             'stop must return inside the 2000ms budget - not five '
             'seconds',
       );
-      // the drain window elapses through the injected clock plus one
-      // nudge per hanger - then no live socket may remain
+      // نافذة التصريف تنقضي عبر الساعة المحقونة مع دفعة واحدة لكل
+      // معلّق — حينها لا يجوز أن يبقى مقبس حي
       _clockMs[0] += 10 * 60 * 1000;
       for (final l in hangers) {
         await l.nudge();
@@ -449,7 +448,7 @@ void main() {
       for (final l in hangers) {
         l.destroy();
       }
-      // a failure before the measured stop still leaves no server behind
+      // إخفاقٌ قبل قياس stop أيضاً لا يترك خادماً خلفه
       await srv.stop().timeout(const Duration(seconds: 5));
     }
   }, timeout: const Timeout(Duration(seconds: 60)));

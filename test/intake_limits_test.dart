@@ -98,7 +98,7 @@ void main() {
     'a body over 1MB is rejected with 413 and never reaches the handler',
     () async {
       final port = await server.start(preferredPort: 0);
-      final body = List<int>.filled(1024 * 1024 + 4096, 0x61); // 'a'
+      final body = List<int>.filled(1024 * 1024 + 4096, 0x61); // الحرف 'a'
       final status = await statusLineOf(
         port,
         postHeaders(body.length),
@@ -227,8 +227,8 @@ void main() {
   test('a 1MiB body of empty JSON elements is rejected with 413 '
       'payload_too_complex before parsing', () async {
     final port = await server.start(preferredPort: 0);
-    // Maximal element density: every three bytes become two decoded map
-    // allocations - exactly the amplification shape the cap exists for.
+    // أكثف كثافة عناصر: كل ثلاث بايتات تصير تخصيصَي خريطة مفككة —
+    // صورة التضخيم بعينها التي وُجد السقف لها.
     final parts = <String>['['];
     var budget = 1024 * 1024 - 2;
     while (budget >= 3) {
@@ -255,8 +255,8 @@ void main() {
     'braces and commas inside JSON strings are not counted as elements',
     () async {
       final port = await server.start(preferredPort: 0);
-      // Structural bytes far beyond the default cap, but all of them sit
-      // inside one string: one element of decoding pressure, and it passes.
+      // بايتات بنيوية فوق السقف الافتراضي بكثير، لكنها كلها داخل
+      // سلسلة واحدة: عنصر ضغط فك واحد، فيمر.
       final hostile = '{[,,{' * (1024 * 1024 ~/ 20);
       final client = HttpClient();
       final req = await client.postUrl(Uri.parse('http://127.0.0.1:$port/'));
@@ -298,7 +298,7 @@ void main() {
       return resp.statusCode;
     }
 
-    // "["a","b"]" carries 2 structural tokens, the 5-element list carries 5.
+    // "["a","b"]" تحمل رزمتين بنيويتين، والقائمة الخماسية تحمل خمس.
     expect(await post('["a","b"]'), 200);
     expect(await post('["a","b","c","d","e"]'), 413);
     client.close();
@@ -307,8 +307,8 @@ void main() {
   test(
     'non-positive caps and timeouts throw ArgumentError at construction',
     () {
-      // Each of these would silently reject or break every request at
-      // runtime; a configuration mistake must fail at construction instead.
+      // كلٌّ من هذه كان سيرفض كل طلب أو يكسره عند التشغيل بصمت؛
+      // وخطأ الإعداد يجب أن يُسقط عند البناء بدلاً من ذلك.
       const badConfigs = [
         BridgeConfig(maxBodyBytes: 0),
         BridgeConfig(maxBodyBytes: -1),

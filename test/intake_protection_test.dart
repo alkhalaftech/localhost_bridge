@@ -363,14 +363,15 @@ void main() {
           isNull,
           reason: 'a real fetch header passes',
         );
-        // Absent Sec-Fetch headers are refused by default: a silent send
-        // (legacy browser, hidden form) never crosses the hardened path.
+        // غياب ترويسات Sec-Fetch يُرفض افتراضياً: إرسال صامت (متصفح
+        // قديم أو نموذج مخفي) لا يعبر المسار المحصّن أبداً.
         expect(
           (await p.check(origin: 'https://a.example'))!.code,
           'cross_site_blocked',
           reason: 'the default refuses headerless sends',
         );
-        // The explicit off-switch is what admits headerless clients.
+        // مفتاح الإطفاء الصريح هو ما يُدخل العملاء العارين من
+        // الترويسات.
         final off = IntakeProtection()
           ..update(
             policy: const OriginPolicy(
@@ -1144,9 +1145,9 @@ void main() {
               'blocked shape',
         );
         expect(asked, 0, reason: 'no question fired');
-        // and the explicit off-switch restores headerless passage — the
-        // check sends no Sec-Fetch headers at all, which is the case the
-        // switch exists for (a legacy browser or a raw non-browser client).
+        // ومفتاح الإطفاء الصريح يعيد العبور العاري من الترويسات —
+        // الفحص لا يرسل ترويسات Sec-Fetch أصلاً، وهي الحالة التي
+        // وُجد المفتاح لها (متصفح قديم أو عميل غير متصفح خام).
         final off = IntakeProtection()
           ..update(
             policy: const OriginPolicy(
@@ -1949,10 +1950,9 @@ void main() {
               askTimeout: Duration(seconds: 60),
             ),
           );
-        // A negative allow-all quota sits above every window length, so it
-        // would answer 429 to every request; a zero ask timeout closes every
-        // consent question before any answer can arrive. Both are
-        // configuration mistakes that must surface at update() time.
+        // حصة سماح شامل سالبة تجلس فوق كل طول نافذة، فكانت ستجيب 429
+        // عن كل طلب؛ ومهلة سؤال صفرية تغلق سؤال موافقة كل قبول قبل
+        // أن يصل أي جواب. كلتاهما خطأ إعداد يجب أن يظهر وقت update().
         expect(
           () => p.update(policy: const OriginPolicy(perOriginPerMinute: -1)),
           throwsArgumentError,
@@ -1967,7 +1967,7 @@ void main() {
           () => p.update(policy: const OriginPolicy(askTimeout: Duration.zero)),
           throwsArgumentError,
         );
-        // No half-apply: the previous policy rules exactly as it stood.
+        // لا تطبيق ناقص: السياسة السابقة تحكم كما كانت بالضبط.
         expect(p.policy.perOriginPerMinute, 30);
         expect(p.policy.askTimeout, const Duration(seconds: 60));
         expect(p.policy.allowed, contains('https://portal.example'));
@@ -1980,8 +1980,8 @@ void main() {
           isNull,
           reason: 'the previous allowlist still decides after a failed update',
         );
-        // And the zero listed quota stays legal: it is the explicit
-        // documented opt-out (the shipped default is 120).
+        // وحصة القائمة الصفرية تبقى مشروعة: هي خيار الإطفاء الصريح
+        // الموثق (الافتراضي المشحون 120).
         p.update(
           policy: const OriginPolicy(
             allowed: ['https://portal.example'],
@@ -2103,10 +2103,10 @@ void main() {
     );
 
     test('logged Origin is stripped of control characters and capped', () {
-      // The Origin header is attacker-controlled input: raw control
-      // characters would forge extra log lines, and an unbounded value
-      // would bloat every throttled line. The log sees a cleaned, capped
-      // form; the counter and the decision still see the real value.
+      // ترويسة Origin مدخلات بيد المهاجم: محارف التحكم الخام كانت
+      // ستصنع أسطر سجل زائفة، والقيمة غير المسقوفة كانت ستنتفخ كل
+      // سطر مخنوق. السجل يرى صورة نظيفة مسقوفة؛ والعداد والقرار
+      // يريان القيمة الحقيقية كما هي.
       final rec = _Rec();
       final p = IntakeProtection(telemetry: rec, nowMs: () => 0);
       final hostile = 'https://evil.example/\u0000\u001Fx${'a' * 500}';

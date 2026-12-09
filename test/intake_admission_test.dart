@@ -1,8 +1,8 @@
-// Witnesses of the one admission step: every acceptance route confirms the
-// recorded value (route, CORS echo, verbose errors), the state effects land
-// on settle alone, and the token is compared at most once per request.
-// Titles in English (published package); unit-level witnesses on
-// IntakeProtection.admit plus one full-server comparison witness.
+// شواهد خطوة القبول الواحدة: كل طريق قبول يؤكد القيمة المسجلة
+// (الطريق، وصدى CORS، وأخطاء الإطناب)، وآثار الحالة تستقر عند
+// التسوية وحدها، والتوكن يقارن مرة على الأكثر لكل طلب. العناوين
+// بالإنجليزية (حزمة منشورة)؛ شواهد وحدة على IntakeProtection.admit
+// مع شاهد مقارنة واحد على خادم كامل.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

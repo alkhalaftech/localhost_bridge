@@ -1,10 +1,9 @@
-// The payload-contract options: every one ships off, and each carries a
-// pair of witnesses - off keeps today's wire letter-for-letter, on
-// produces the opt-in refusal or delivery. The four new refusal codes
-// ride the single rejection registry like every other code, and the
-// binary ceiling is an internal named constant, deliberately not an
-// option. Titles in English (published package); comments explain the
-// code to the developer reading it.
+// خيارات عقد الحمولة: كلها تُشحن مطفأة، وكل واحد يحمل زوج شواهد —
+// الإطفاء يُبقي سلك اليوم حرفاً بحرف، والتسليح ينتج الرفض أو
+// التسليمَ باختيار صريح. رموز الرفض الأربعة الجديدة تسلك سجل
+// رموز الرفض الواحد كسائر الرموز، وسقف الثنائي ثابت داخلي مسمّى
+// عمداً لا خيار. العناوين بالإنجليزية (حزمة منشورة)؛ والتعليقات
+// تشرح الكود لمن يقرؤه من المطورين.
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data' show Uint8List;
@@ -321,12 +320,12 @@ void main() {
 
   test('json-only off: a raw device-language command is served as raw '
       'text exactly as today', () async {
-    // The device-command-language sample: two EPL2 lines in their
-    // documented factory-manual forms - Eltron Programmer's Manual
-    // Rev. D (980352-001): the X frame `X x,y,thickness,x_end,y_end`
-    // with the manual's own example X50,200,5,400,20 (p. 3-120), and
-    // the LO line `LO x,y,h_length,v_length` with the manual's example
-    // LO200,50,20,400 (p. 3-69).
+    // عينة لغة أوامر الجهاز: سطران EPL2 بصورتيهما الموثقتين من
+    // دليل المصنع — Eltron Programmer's Manual Rev. D (980352-001):
+    // إطار X بالصورة `X x,y,thickness,x_end,y_end` مع مثال الدليل
+    // نفسه X50,200,5,400,20 (ص 3-120)، وسطر LO بالصورة
+    // `LO x,y,h_length,v_length` مع مثال الدليل LO200,50,20,400
+    // (ص 3-69).
     const deviceJob = 'X50,200,5,400,20\r\nLO200,50,20,400';
     final seen = <List<String>>[];
     server = _server(
@@ -766,7 +765,7 @@ void main() {
       'and exotic types still refuse 415', () async {
     server = _server(config: const BridgeConfig(acceptBinaryBodies: true));
     await server.start(preferredPort: 0);
-    final overCeiling = Uint8List(64 * 1024 * 4 + 1); // 256 KiB + 1
+    final overCeiling = Uint8List(64 * 1024 * 4 + 1); // 256 ك.ب + 1
     final res = await _post(
       server,
       body: overCeiling,

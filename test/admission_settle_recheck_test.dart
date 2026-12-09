@@ -1,13 +1,12 @@
-// Witnesses of the settle-time re-check: a record's verdict is a pure
-// read taken at admission, and the host-owned measure around it may
-// hold the request - a concurrent request can consume the one-shot
-// facts (the one-time grant, a pairing proof's replay slot, the
-// per-origin quota seat, the token guess budget) inside that window.
-// The settle step re-reads those facts on the live state: a consumed
-// fact flips the record into the standing refusal for the live state,
-// so one grant serves one request and one proof passes once. Unit
-// witnesses on IntakeProtection plus two full-server witnesses behind
-// a telemetry gate that holds the measured body until released.
+// شواهد إعادة الفحص لحظة التسوية: حُكم السجل قراءةٌ نقية تُؤخذ عند
+// القبول، والمقياس المملوك للمضيف من حولها قد يحبس الطلب — فطلبٌ
+// متزامن قادر على استهلاك الوقائع أحادية الاستعمال (المنحة الواحدة،
+// وخانة إعادة إثبات الاقتران، ومقعد حصة الأصل، وميزانية تخمين
+// التوكن) داخل تلك النافذة. خطوة التسوية تعيد قراءة تلك الوقائع على
+// الحالة الحية: واقعةٌ مستهلكة تقلب السجل إلى الرفض الواقف للحالة
+// الحية، فمنحةٌ واحدة تخدم طلباً واحداً وإثباتٌ واحد يجوز مرة
+// واحدة. شواهد وحدة على IntakeProtection وشاهدَي خادم كامل خلف
+// بوابة قياس تُمسك الجسم المقيساً حتى يُفرَج عنه.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

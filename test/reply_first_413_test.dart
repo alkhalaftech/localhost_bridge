@@ -1,11 +1,10 @@
-// Witnesses of the reply-first 413 route: the counter-path rejection is
-// handed back at the crossing moment, the reply is written and flushed on
-// the detached socket before any drain byte, the unread remainder drains
-// bounded in the background holding no concurrency seat, and the cut
-// follows - no path cuts before the reply is on the wire. A sender that
-// finishes within the bounds reads the reply as before; a sender that
-// never stops reads it too (20 of 20 locally); and the seat is free the
-// moment the reply is written, not after the drain ends.
+// شواهد طريق «الرد أولاً» في 413: رفض الطريق المضاد يُعاد لحظة
+// العبور، والرد يُكتب ويُفرَّغ على المقبس المنفصل قبل أي بايتة
+// تصريف، والباقي غير المقروء يُصرَّف محدوداً في الخلفية بلا مقعد
+// تزامن، والقطع يليه — لا طريق يقطع قبل أن يكون الرد على السلك.
+// المرسل الذي يكمل داخل الحدود يقرأ الرد كما كان؛ والمرسل الذي
+// لا يتوقف يقرأه هو الآخر (20 من 20 محلياً)؛ والمقعد يحرر لحظة
+// كتابة الرد، لا بعد انتهاء التصريف.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

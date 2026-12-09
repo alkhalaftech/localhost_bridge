@@ -1,14 +1,13 @@
-// The listeners, the lifecycle, and the health page: the optional ::1
-// listener widens the host authorities in the same start, the optional
-// unix-socket listener serves local CLI clients behind owner-only file
-// permissions, pause/resume rebind the remembered port (or refuse it with
-// the named bind failure when another process took it), instance info
-// carries the actual port, a stable instance id, and the protocol version,
-// and the armed /health page passes the standing gate and answers the
-// accepted origin alone with no version and no details. Every option is
-// off by default: the disarmed wire is letter identical to previous
-// releases (a GET /health still reads 405, the authority set keeps exactly
-// the IPv4 loopback forms).
+// المستمعات ودورة الحياة وصفحة الصحة: مستمع ::1 الاختياري يوسّع
+// سلطات المضيف في البدء نفسه، ومستمع مقبس unix الاختياري يخدم
+// عملاء CLI المحليين خلف أذونات ملف للمالك وحده، وpause/resume
+// يعيدان ربط المنفذ المحفوظ (أو يرفضانه بفشل الربط المسمى حين
+// أخذه process آخر)، ومعلومات النسخة تحمل المنفذ الفعلي ومعرف
+// نسخة مستقراً وإصدار البروتوكول، وصفحة /health المسلَّحة تعبر
+// البوابة الواقفة وتجيب الأصل المقبول وحده بلا إصدار ولا تفصيل.
+// وكل خيار مطفأ افتراضياً: السلك غير المسلَّح مطابق حرفاً بحرف
+// للإصدارات السابقة (‏GET ‏/health ما يزال يقرأ 405، ومجموعة
+// السلطات تحفظ صور IPv4 للعودة المحلية بعينها).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -250,7 +249,7 @@ void main() {
   test('the optional unix-socket listener serves a local CLI client and '
       'the socket file carries owner-only permissions', () async {
     if (!_isPosix) {
-      return; // unix sockets are a Linux/macOS fact; the live witness runs there
+      return; // مقابس unix واقعة في Linux/macOS؛ الشاهد الحي يشغّل هناك
     }
     final dir = await _unixParentDir();
     addTearDown(() async {
@@ -331,7 +330,7 @@ void main() {
   test('a writable parent without the sticky bit fails the start closed '
       'naming the folder, and the tightened directory serves', () async {
     if (!_isPosix) {
-      return; // unix sockets are a Linux/macOS fact; the live witness runs there
+      return; // مقابس unix واقعة في Linux/macOS؛ الشاهد الحي يشغّل هناك
     }
     final dir = await _unixParentDir();
     addTearDown(() async {
@@ -414,7 +413,7 @@ void main() {
   test('a missing /bin/chmod fails the start closed and the failure '
       'message names /bin/chmod', () async {
     if (!_isPosix) {
-      return; // unix sockets are a Linux/macOS fact; the live witness runs there
+      return; // مقابس unix واقعة في Linux/macOS؛ الشاهد الحي يشغّل هناك
     }
     // شاهد الأداة الغائبة: حين يتعذر تنفيذ /bin/chmod يفشل البدء كله
     // فشلاً مغلقاً والرسالة تسمّي الأداة نفسها كي يعرف المضيف الدواء —
@@ -523,7 +522,7 @@ void main() {
   test('a chmod-guard failure lifts the private directory it just created '
       '- nothing is left behind', () async {
     if (!_isPosix) {
-      return; // unix sockets are a Linux/macOS fact; the live witness runs there
+      return; // مقابس unix واقعة في Linux/macOS؛ الشاهد الحي يشغّل هناك
     }
     // نمط الشاهد الصادق: حيث تعمل الأداة لا سبيل لإفشال الحارس فيُقال
     // التخطي بصدق — والإثبات الحي في الحاوية التي قنّعت الأداة فوق
@@ -642,7 +641,7 @@ void main() {
   test('a permissive unix parent refuses the start at once with the '
       'folder-naming message - no port-unavailable wrap around it', () async {
     if (!_isPosix) {
-      return; // unix sockets are a Linux/macOS fact; the live witness runs there
+      return; // مقابس unix واقعة في Linux/macOS؛ الشاهد الحي يشغّل هناك
     }
     final dir = await _unixParentDir();
     addTearDown(() async {
@@ -997,7 +996,7 @@ void main() {
   test('a unix socket parent directory is a Linux/macOS option - Windows '
       'refuses it at construction', () {
     if (!Platform.isWindows) {
-      return; // the refusal is the Windows fact; the witness runs there
+      return; // الرفض واقعة في Windows؛ الشاهد يشغّل هناك
     }
     expect(
       () => LocalIntakeServer(

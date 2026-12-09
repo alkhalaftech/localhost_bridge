@@ -1,13 +1,12 @@
-// The WebSocket channel: a host-chosen path serves the upgrade handshake
-// through the single admission step (the standing wire codes refuse it
-// before the upgrade), the first message carries the credential (the
-// token or a pairing signature) within the auth deadline, and every
-// inbound message is a command passing the same payload checks - on a
-// pairing-authenticated channel each command rides its own signed
-// {"pairing","correlationId","body"} envelope, while a token channel
-// keeps its raw message. The
-// channel holds one concurrency seat for its lifetime - the seat caps
-// bound the live connections exactly like they bound the live commands.
+// قناة WebSocket: مسار يختاره المضيف يخدم مصافحة الترقية عبر
+// خطوة القبول الواحدة (رموز السلك الواقفة ترفضها قبل الترقية)،
+// والرسالة الأولى تحمل بيانات الاعتماد (التوكن أو توقيع اقتران)
+// داخل مهلة الاستيثاق، وكل رسالة واردة أمر يمر فحوص الحمولة
+// نفسها — على قناة مستوثقة بالاقتران يسير كل أمر في غلافه
+// الموقَّع {"pairing","correlationId","body"} بينما قناة التوكن
+// تُبقي رسالتها الخام. والقناة تمسك مقعد تزامن واحد طوال عمرها —
+// أسقف المقاعد تقيّد الاتصالات الحية تماماً كما تقيّد الأوامر
+// الحية.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -1020,7 +1019,7 @@ void main() {
     final c = await start();
     try {
       final ws = await openChannel(c.srv.port);
-      ws.add(jsonEncode('')); // empty_payload
+      ws.add(jsonEncode('')); // رمز empty_payload
       final (replies, _) = await readUntil(ws, 1);
       expect(replies.single, contains('"empty_payload"'));
       await ws.close();

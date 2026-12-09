@@ -32,7 +32,7 @@ const String _chunkedBody = '5\r\nhello\r\n0\r\n\r\n';
 class _Case {
   const _Case(this.id, this.headers, this.expect);
   final String id;
-  final String headers; // header lines, CRLF-joined, without the end
+  final String headers; // أسطر الترويسة موصولة بـCRLF دون سطر النهاية
   final Map<FramingDialect, String> expect;
 }
 

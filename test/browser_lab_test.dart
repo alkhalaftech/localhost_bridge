@@ -353,9 +353,9 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
 
 (async () => {
   mark('LAB-PAGE-ORIGIN:' + location.origin);
-  // Scenario 1: the tokened page. Content-Type application/json plus
-  // X-Bridge-Token make the browser preflight first, so a readable verdict
-  // here is only reachable if that preflight crossed.
+  // المشهد 1: الصفحة الحاملة التوكن. ترويسة Content-Type من نوع
+  // application/json مع X-Bridge-Token تجعلان المتصفح يمر بطلب الفحص
+  // المسبق أولاً، فحكمٌ مقروء هنا لا يُبلغ إلا إذا عبر ذلك الفحص فعلاً.
   try {
     const res = await postJson(ADMITTED_BRIDGE, {
       'X-Bridge-Token': TOKEN,
@@ -372,8 +372,8 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       mark('LAB-TOKENED:THREW');
     }
   }
-  // Scenario 3, browser side: the preflight endpoint itself answers an
-  // OPTIONS round trip from the page origin.
+  // المشهد 3، جهة المتصفح: نقطة نهاية الفحص المسبق نفسها تجيب دورة
+  // OPTIONS قادمة من أصل الصفحة.
   try {
     const res = await boundedFetch(ADMITTED_BRIDGE,
                                    {method: 'OPTIONS', mode: 'cors'});
@@ -385,10 +385,9 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       mark('LAB-OPTIONS:THREW');
     }
   }
-  // Scenario 3, negative control: a request header the bridge never
-  // allows must make the browser itself fail the preflighted call - if
-  // this line ever reports a status, the browser did not really consult
-  // the preflight.
+  // المشهد 3، ضابط سلبي: ترويسة طلب لا يسمح بها الجسر أبداً يجب أن
+  // تجعل المتصفح نفسه يُخفق النداءَ المفحوص مسبقاً — فإن سطراً كهذا
+  // أبلغ حالةً يوماً، فالمتصفح لم يستشر الفحص المسبق حقاً.
   try {
     const res = await postJson(ADMITTED_BRIDGE, {'X-Lab-NotAllowed': '1'});
     mark('LAB-NOPREFLIGHT:' + res.status);
@@ -399,10 +398,10 @@ async function signProof(tokenHex, pairingId, method, path, correlationId, body)
       mark('LAB-NOPREFLIGHT:BLOCKED-BY-PREFLIGHT');
     }
   }
-  // Scenario 2, browser side: the unpaired page against the default
-  // bridge. The refusal carries no CORS echo, so the browser shows no
-  // verdict at all - that is the designed unreadable refusal, and a
-  // readable verdict here would be a regression the lab must catch.
+  // المشهد 2، جهة المتصفح: الصفحة غير المقترنة أمام الجسر الافتراضي.
+  // الرفض بلا صدى CORS، فالمتصفح لا يُظهر حكماً أصلاً — وذلك هو
+  // الرفض غير المقروء التصميمي، وأي حكم مقروء هنا انحدارٌ يجب أن
+  // يمسكه المختبر.
   try {
     const res = await postJson(DEFAULT_BRIDGE, {});
     let body = null;

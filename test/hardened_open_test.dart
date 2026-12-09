@@ -261,10 +261,10 @@ void main() {
     'requireFetchMetadata off',
     timeout: const Timeout(Duration(seconds: 20)),
     () async {
-      // The default refuses headerless sends: a legacy browser or a hidden
-      // form would otherwise fire silently through the hardened allow-all
-      // path. The explicit off-switch is the only way a headerless client
-      // crosses it.
+      // الافتراضي يرفض الإرسالات العارية من ترويسات Sec-Fetch: متصفح قديم
+      // أو نموذج مخفي أطلق لولا ذلك بصمت عبر مسار السماح الشامل
+      // المحصّن. ومفتاح الإطفاء الصريح هو الطريق الوحيد الذي يعبره
+      // عميل بلا ترويسات.
       final srv = makeServer();
       final p = await srv.start(preferredPort: 0);
       addTearDown(srv.stop);
@@ -818,10 +818,10 @@ void main() {
     'token_locked 429 echoes CORS: the page reads the code and Retry-After',
     timeout: const Timeout(Duration(seconds: 20)),
     () async {
-      // Discovery policy + token: the unknown valid origin sits on the
-      // consent path (origin_pending 403), so a guessing origin accumulates
-      // misses until the per-origin lock answers 429 token_locked — and the
-      // page must still be able to read the code and the honest wait.
+      // سياسة الاكتشاف + التوكن: الأصل الصحيح المجهول يجلس على مسار
+      // الموافقة (origin_pending 403)، فالأصل المخمِّن يراكم أخطاءه
+      // حتى يجيب قفل الأصل 429 token_locked — وعلى الصفحة أن تبقى
+      // قادرة على قراءة الرمز والانتظار الصادق.
       const token =
           'a3f1c52e94b7d068f5e2a9c4b1d7e8036f9a2c5e8b1d7f04a6c9e2d5f8b3a1c7';
       final srv = LocalIntakeServer(

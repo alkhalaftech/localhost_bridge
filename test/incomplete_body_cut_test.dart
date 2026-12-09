@@ -1,9 +1,8 @@
-// Witness of the seven pre-seat cut paths over an incomplete declared body:
-// each path answers on the wire and cuts the connection - no reply hangs
-// forever and no socket survives the reply. Titles in English (published
-// package); the deadlines are deterministic through the injected clock, the
-// reply reader is bounded by a short timeout so a hang fails the test fast,
-// and every socket is destroyed in teardown.
+// شاهد مسارات القطع السبعة قبل المقاعد فوق جسم معلَن ناقص: كل مسار
+// يجيب على السلك ويقطع الاتصال — لا رد معلّق إلى الأبد ولا مقبس
+// ينجو بعد الرد. العناوين بالإنجليزية (حزمة منشورة)؛ والمهل حتمية
+// عبر الساعة المحقونة، وقارئ الرد محدود بمهلة قصيرة فيُسقط
+// التعليق الاختبارَ سريعاً، وكل مقبس يُدمَّر في التفكيك.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -159,7 +158,7 @@ class _Link {
       socket.add(utf8.encode('B'));
       await socket.flush();
     } on Object {
-      // already dead - fine
+      // ميت سلفاً — لا بأس
     }
   }
 
@@ -210,7 +209,7 @@ String _statusOf(String head) => head.isEmpty ? '' : head.split('\r\n').first;
 
 void main() {
   setUp(() {
-    // a fresh clock cell per test so no test inherits another's advance
+    // خلية ساعة جديدة لكل اختبار فلا يرث اختبارٌ تقديمَ اختبار آخر
     _clockMs[0] = 0;
   });
 
@@ -348,7 +347,7 @@ void main() {
     _Link? liar;
     final holders = <Future<(int, String)>>[];
     try {
-      // fill all sixteen seats with handlers that entered but never finish
+      // املأ المقاعد الستة عشر كلها بمعالجات دخلت ولا تُكمل أبداً
       for (var i = 0; i < 16; i++) {
         holders.add(_post(srv.port, origin: 'https://portal.example'));
       }
@@ -363,8 +362,7 @@ void main() {
             'all sixteen handlers must be seated before the busy '
             'witness fires',
       );
-      // the seventeenth request with an incomplete declared body lands on
-      // the busy gate
+      // الطلب السابع عشر بجسم معلَن ناقص يهبط على بوابة الانشغال
       liar = await _Link.open(
         srv.port,
         _postHead(srv.port, origin: 'https://portal.example'),

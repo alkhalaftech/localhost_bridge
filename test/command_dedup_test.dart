@@ -1,10 +1,9 @@
-// The library dedup helper (DedupLedger + idempotentCommand) at unit
-// level: the replay verdicts, the duplicate-in-flight refusal, the
-// fail-closed full ledger, the ttl expiry on the injected clock, and the
-// fixed failure sentence. The wire-level story (the same command twice,
-// the second send after an artificial 504) stays guarded in
-// idempotent_handler_test.dart, which imports the example that wires this
-// exact library code.
+// مساعد منع التكرار المكتبي (DedupLedger + idempotentCommand) على
+// مستوى الوحدة: أحكام الإعادة، ورفض duplicate-in-flight، والسجل
+// الممتلئ بإغلاقه فشلاً، وانقضاء ttl على الساعة المحقونة، وجملة
+// الفشل الثابتة. قصة السلك (الأمر نفسه مرتين، والإرسال الثاني بعد
+// 504 مصطنعة) تبقى محرسة في idempotent_handler_test.dart الذي
+// يستورد المثال الموصل لهذا الكود المكتبي بعينه.
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
 import 'package:localhost_bridge/src/command_dedup.dart'

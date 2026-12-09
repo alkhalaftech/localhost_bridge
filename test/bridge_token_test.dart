@@ -1,7 +1,7 @@
-// Witness of the recommended token path: generateBridgeToken() is the
-// documented way to set up the token, so its shape and uniqueness are
-// pinned here against the two gates the suite enforces elsewhere - the
-// minimum update() accepts and the token_too_long header cap.
+// شاهد مسار التوكن الموصى به: generateBridgeToken() هي الطريقة
+// الموثقة لتجهيز التوكن، فشكله وفرادته مثبتان هنا أمام البوابتين
+// اللتين تفرضهما الحزمة في مواضع أخرى — الحد الأدنى الذي يقبله
+// update() وسقف الترويسة token_too_long.
 import 'dart:convert';
 
 import 'package:test/test.dart';

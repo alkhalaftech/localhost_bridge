@@ -1,8 +1,7 @@
-// Witness of the HEAD contract: a response to a HEAD request carries no
-// body on the wire - the framing headers (with the would-be body length
-// as metadata) ride alone, and the connection closes after the header
-// section. The method gate is where every HEAD lands, so the raw-socket
-// reply is the path under test.
+// شاهد عقد HEAD: الرد على طلب HEAD لا يحمل جسداً على السلك —
+// ترويسات التأطير (وطول الجسم المفترض معها بيانات وصفية) تسير
+// وحدها، ويُغلق الاتصال بعد قسم الترويسات. وبوابة الطريقة هي موضع
+// هبوط كل HEAD، فرد المقبس الخام هو المسار تحت الاختبار.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

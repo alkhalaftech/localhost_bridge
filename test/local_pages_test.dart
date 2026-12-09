@@ -1,11 +1,11 @@
-// The local pages: the host passes pages from memory (path, content,
-// content type) and the bridge serves them over GET on those paths only,
-// behind the standing host-authority gate, carrying the page's security
-// headers. The page's own origin - the bridge's bound loopback origin -
-// crosses the admission on its own explicit path, never through the
-// allow-all path, while any other loopback origin stays refused exactly
-// like before. The option is off by default: the disarmed wire is letter
-// identical (every GET still answers 405).
+// الصفحات المحلية: المضيف يمرر صفحات من الذاكرة (المسار،
+// والمحتوى، ونوع المحتوى) والجسر يخدمها بـGET على تلك المسارات
+// وحدها، خلف بوابة سلطة المضيف الواقفة، حاملةً ترويسات أمن
+// الصفحة. وأصل الصفحة نفسها — أصل عودة الجسر المرتبط — يعبر
+// القبول على مساره الصريح هو، لا عبر مسار السماح الشامل أبداً،
+// بينما أي أصل عودة آخر يبقى مرفوضاً كما كان حرفاً بحرف. والخيار
+// مطفأ افتراضياً: السلك غير المسلَّح مطابق حرفاً بحرف (كل GET ما
+// يزال يجيب 405).
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

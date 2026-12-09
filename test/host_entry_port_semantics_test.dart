@@ -1,12 +1,12 @@
-// Witness of the settled allowlist port semantics - documentation made
-// testable, no behavior change. The four entry forms gate differently and
-// this is the contract: a full origin entry matches the exact origin
-// string (scheme, host, and port exactly as written - a portless entry
-// matches only the portless form, which is what browsers send for
-// default ports); a bare-host entry matches the host name on any port;
-// a *.domain entry matches its subdomains on any port. The page's port
-// is chosen by whoever serves the page, so the bare and wildcard forms
-// gate on the domain while the full form pins the origin.
+// شاهد دلالات المنفذ المقررة في قائمة السماح — توثيق صار اختباراً
+// بلا تغيير سلوك. أشكال المداخل الأربعة تحرس اختلافاً وهذا هو
+// العقد: مدخل الأصل الكامل يطابق نص الأصل الحرفي (المخطط والمضيف
+// والمنفذ كما كُتبت بالضبط — والمدخل عديم المنفذ يطابق الصورة
+// عديمة المنفذ وحدها، وهي ما يرسله المتصفح للمنافذ الافتراضية)؛
+// ومدخل المضيف المجرد يطابق اسم المضيف على أي منفذ؛ ومدخل النجمة
+// ‏(*.domain) يطابق نطاقاته الفرعية على أي منفذ. ومنفذ الصفحة
+// يختاره من يخدمها، فشكلَي المجرد والنجمة يحرسان النطاق بينما
+// الشكل الكامل يثبت الأصل.
 import 'package:test/test.dart';
 import 'package:localhost_bridge/localhost_bridge.dart';
 

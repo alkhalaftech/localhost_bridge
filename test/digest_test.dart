@@ -1,22 +1,20 @@
-// Official-vector witnesses for the internal digest primitives.
+// شواهد المتجهات الرسمية لأوليات التلخيص الداخلية.
 //
-// SHA-256 is pinned to the FIPS "SHA-256 Examples" appendix: FIPS
-// 180-2 Appendix B (sections B.1 one-block, B.2 multi-block, B.3
-// long message of one million 'a'), the same examples NIST's CSRC
-// page for SHA-256 example messages reproduces. FIPS 180-4's own
-// Appendix B is References and points to that page, so the examples
-// appendix of 180-2 is the printed source of record. The
-// empty-message digest is not printed in either standard's appendix
-// nor in the NIST example PDFs; it was verified live against two
-// independent reference implementations (OpenSSL and Python's
-// hashlib), and RFC 6234 section 8.5 carries the other three vectors
-// as a cross-check.
+// ‏SHA-256 مثبت على ملحق «SHA-256 Examples» في FIPS: الملحق B من
+// ‏FIPS 180-2 (القسم B.1 كتلة واحدة، وB.2 كتل متعددة، وB.3 رسالة
+// طويلة من مليون حرف a)، وهي الأمثلة نفسها التي يعيد نشرها صف examples
+// رسائل SHA-256 في CSRC التابع لـNIST. والملحق B في FIPS 180-4
+// نفسه مراجع يشير إلى تلك الصفحة، فملحق الأمثلة في 180-2 هو المصدر
+// المطبوع المعتمد. وتلخيص الرسالة الفارغة غير مطبوع في ملحق أيٍّ من
+// المعيارين ولا في ملفات NIST للمثال؛ وقد تحقق حياً مقابل تطبيقين
+// مرجعيين مستقلين (OpenSSL وhashlib في بايثون)، والقسم 8.5 من
+// ‏RFC 6234 يحمل المتجهات الثلاثة الأخرى تدقيقاً متبادلاً.
 //
-// HMAC-SHA-256 is pinned to RFC 4231 Test Cases 1-7 (sections
-// 4.2-4.8, the HMAC-SHA-256 line of each case). Case 5 is published
-// truncated to 128 bits, so exactly the first 16 bytes are compared,
-// as the RFC prints them. Cases 6 and 7 use a 131-byte key, which
-// exercises the hash-the-key branch of RFC 2104.
+// ‏HMAC-SHA-256 مثبت على حالات الاختبار 1-7 في RFC 4231 (الأقسام
+// ‏4.2-4.8، سطر HMAC-SHA-256 في كل حالة). والحالة 5 منشورة مقطوعة
+// إلى 128 بتاً، فما يقارن بالضبط أول 16 بايتة كما تطبعها الـRFC.
+// والحالتان 6 و7 تستعملان مفتاحاً من 131 بايتة، فيمرّان بفرع تلخيص
+// المفتاح في RFC 2104.
 import 'dart:convert';
 
 import 'package:test/test.dart';

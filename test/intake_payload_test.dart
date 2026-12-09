@@ -96,8 +96,8 @@ void main() {
     final req = await client.postUrl(Uri.parse('http://127.0.0.1:$port/'));
     req.headers.set('Origin', 'https://portal.example');
     req.headers.contentType = ContentType.json;
-    // two wrapper keys present at once: an ambiguous envelope must not be
-    // resolved silently by the key order - it is refused as a whole
+    // مفتاحا غلاف حاضران معاً: غلاف ملتبس لا يجوز أن يُحل بصمت
+    // بترتيب المفاتيح — يُرفض ككتلة واحدة
     req.write('{"payload":["A"],"data":["B"]}');
     final resp = await req.close();
     final body = await resp.transform(utf8.decoder).join();

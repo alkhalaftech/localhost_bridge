@@ -1,9 +1,9 @@
-// The streaming reply channel: a command that opts in with the
-// X-Bridge-Stream header reads text/event-stream on the wire - progress
-// frames first, then the final result frame carrying the standing reply
-// contract. The option is off by default: an unknown header keeps the
-// ordinary JSON reply byte-identical, and only the armed config + the
-// header pair turns a command into a stream.
+// قناة الرد المتدفق: الأمر الذي يختارها بترويسة X-Bridge-Stream
+// يُقرأ عليه text/event-stream على السلك — إطارات تقدم أولاً، ثم
+// إطار النتيجة الختامي الحامل لعقد الرد الواقف. والخيار مطفأ
+// افتراضياً: ترويسة مجهولة تُبقي رد JSON العادي مطابقاً بايتاً
+// بايتاً، ولا يقلب الإعداد المسلَّح + زوج الترويسة الأمرَ تدفقاً
+// إلا معاً.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -248,10 +248,10 @@ void main() {
       onCommand: (cmd) async {
         cmd.progress?.call('small');
         cmd.progress?.call('p' * (70 * 1024));
-        // The refusal ended the channel - the sink is inert and the
-        // handler is asked to wrap up; read the signal here.
+        // الرفض أنهى القناة — فالمصبة خامدة والمعالج يُطلب منه
+        // الإنهاء؛ اقرأ الإشارة هنا.
         seenCancelled.add(cmd.cancellation.isCancelled);
-        // A late report does nothing and throws nothing.
+        // التقرير المتأخر لا يفعل شيئاً ولا يرمي شيئاً.
         cmd.progress?.call('late');
         return const CommandOutcome(ok: true, data: {'late': true});
       },

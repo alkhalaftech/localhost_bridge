@@ -1,14 +1,13 @@
-// The single rejection-code registry, walked end to end: every registered
-// code is produced on the live wire, the literal code rides the reply body
-// with the registered status, and the registered close flavor is what
-// actually happens - the documented immediate cut for the two documented
-// paths, the bounded drain for every other unread body, a dead connection
-// for every read body. A code the server produces but the registry lacks
-// cannot reach the wire at all (the resolver throws), and a registered code
-// no scenario walks fails the coverage verdict. The README wire table is
-// matched against the same registry line for line. Titles in English
-// (published package); deadlines are deterministic through the injected
-// clock in the incomplete-body patterns.
+// سجل رموز الرفض الواحد، ممشوطاً من طرفه إلى طرفه: كل رمز مسجل
+// يُنتَج على السلك الحي، والرمز الحرفي يسافر في جسم الرد بالحالة
+// المسجلة، ونكهة الإغلاق المسجلة هي ما يقع فعلاً — القطع الفوري
+// الموثق للمسارين الموثقين، والتصريف المحدود لكل جسم غير مقروء
+// سواهما، والاتصال الميت لكل جسم مقروء. والرمز الذي ينتجه الخادم
+// وينقصه السجل لا يصل السلك أصلاً (حلّال الرموز يرمي)، والرمز
+// المسجل الذي لا يمشه أي مشهد يُسقط حكم التغطية. وجدول السلك في
+// README يقابل بالسجل نفسه سطراً بسطر. العناوين بالإنجليزية
+// (حزمة منشورة)؛ والمهل حتمية عبر الساعة المحقونة في أنماط
+// الجسم الناقص.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -153,7 +152,7 @@ class _Link {
       socket.add(utf8.encode('B'));
       await socket.flush();
     } on Object {
-      // already dead - fine
+      // ميت سلفاً — لا بأس
     }
   }
 
@@ -289,7 +288,7 @@ IntakeProtection _strictPairing({
 List<_Scenario> _scenarios() {
   final cases = <({String code, bool preBody, Future<_Walk> Function() run})>[];
 
-  // 400 - wire shapes over an incomplete declared body
+  // 400 - أشكال السلك فوق جسم معلَن ناقص
   cases.add((
     code: 'origin_too_long',
     preBody: true,
@@ -374,7 +373,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 403 - policy and authority denials, all pre-read
+  // 403 - رفضا السياسة والسلطة، كلها قبل القراءة
   cases.add((
     code: 'origin_not_listed',
     preBody: true,
@@ -524,7 +523,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 403 - the pairing gate over a fully read body
+  // 403 - بوابة الاقتران فوق جسم مقروء كاملاً
   cases.add((
     code: 'pair_code_invalid',
     preBody: false,
@@ -591,7 +590,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 429 - the pairing budget over a fully read body
+  // 429 - ميزانية الاقتران فوق جسم مقروء كاملاً
   cases.add((
     code: 'pair_budget_exceeded',
     preBody: false,
@@ -626,7 +625,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 403 - the replayed pairing signature over a fully read body
+  // 403 - توقيع الاقتران المعاد فوق جسم مقروء كاملاً
   cases.add((
     code: 'pair_signature_replay',
     preBody: false,
@@ -682,7 +681,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 429 - budgets over an unread body
+  // 429 - الميزانيات فوق جسم غير مقروء
   cases.add((
     code: 'origin_rate_limited',
     preBody: true,
@@ -751,7 +750,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 503 - disposal and the documented immediate-cut busy gate
+  // 503 - الإتلاف وبوابة الانشغال ذات القطع الفوري الموثق
   cases.add((
     code: 'protection_disposed',
     preBody: true,
@@ -811,9 +810,9 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 503 - the per-origin seat share, the same immediate-cut family as
-  // the busy gate: one origin holds its full share and the next request
-  // over an unread body is refused past it
+  // 503 - حصة مقاعد الأصل، من عائلة القطع الفوري نفسها كبوابة
+  // الانشغال: أصلٌ يمسك حصته كاملة والطلب التالي فوق جسم غير مقروء
+  // يُرفض بعدها
   cases.add((
     code: 'origin_seat_limit',
     preBody: true,
@@ -855,7 +854,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 413 - the declared-length gate is pre-read
+  // 413 - بوابة الطول المعلَن قبل القراءة
   cases.add((
     code: 'payload_too_large',
     preBody: true,
@@ -869,7 +868,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 415 - post-admission, still pre-read
+  // 415 - بعد القبول، وما يزال قبل القراءة
   cases.add((
     code: 'unsupported_media_type',
     preBody: true,
@@ -887,8 +886,8 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 408 - the read deadline over a stalled declared body (managed close
-  // over the paused read, reply delivered first)
+  // 408 - مهلة القراءة فوق جسم معلَن متعثر (إغلاق مُدبَّر فوق
+  // القراءة الموقوفة، والرد يُسلَّم أولاً)
   cases.add((
     code: 'request_timeout',
     preBody: true,
@@ -902,7 +901,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // Read-body rejections: full bodies, dead connections after the reply
+  // رفضُ الأجسام المقروءة: أجسام كاملة واتصالات ميتة بعد الرد
   cases.add((
     code: 'invalid_utf8',
     preBody: false,
@@ -956,7 +955,7 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 400 - the payload-contract options, each armed over a fully read body
+  // 400 - خيارات عقد الحمولة، كل واحد مسلَّح فوق جسم مقروء كاملاً
   cases.add((
     code: 'invalid_payload_item',
     preBody: false,
@@ -1079,9 +1078,9 @@ List<_Scenario> _scenarios() {
     },
   ));
 
-  // 413 - the handler-phase reply data over the internal page cap: the
-  // command ran, and the whole result is refused (a read body - the
-  // managed close), the code counted at the single reply exit
+  // 413 - بيانات رد طور المعالج فوق السقف الداخلي للصفحة: الأمر
+  // شُغِّل، والنتيجة كلها تُرفض (جسم مقروء — الإغلاق المُدبَّر)،
+  // والرمز معدود عند مخرج الرد الواحد
   cases.add((
     code: 'reply_data_too_large',
     preBody: false,

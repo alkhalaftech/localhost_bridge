@@ -369,9 +369,9 @@ void main() {
     final p = await srv.start(preferredPort: 0);
     addTearDown(srv.stop);
     expect(p, greaterThan(0));
-    // The rejection must travel through the returned future: a caller
-    // attaching catchError to the result never sees a synchronous throw,
-    // because there is no result to attach it to.
+    // الرفض يجب أن يمر عبر المستقبل المرجَّع: من يعلّق catchError
+    // على النتيجة لا يرى رمياً متزامناً أبداً، إذ لا نتيجة أصلاً
+    // يعلّق إليها.
     Object? caught;
     final second = srv.start(preferredPort: 0).catchError((Object e) {
       caught = e;

@@ -1,10 +1,9 @@
-// The pre-auth channel pool: an unauthenticated WebSocket channel waits
-// for its credential inside a small internal pool (a total cap and a
-// per-origin cap keyed by the normalized origin) and holds no command
-// seat while it waits - a flood of credential-less channels can never
-// starve the command seats, and a channel above the pool caps is
-// refused before the upgrade with the standing wire codes. stop closes
-// the pool with the live channels and waits for it to empty.
+// مجمّع القنوات قبل الاستيثاق: قناة WebSocket غير مستوثقة تنتظر
+// بيانات اعتمادها داخل مجمّع داخلي صغير (سقف كلي وسقف لكل أصل
+// مفتاحه الأصل المنمط) ولا تمسك مقعد أمر أثناء انتظارها — فطوفان
+// قنوات عارية من الاعتماد لا يستطيع إجماع مقاعد الأوامر أبداً،
+// والقناة فوق أسقف المجمّع تُرفض قبل الترقية برموز السلك الواقفة.
+// وstop يغلق المجمّع مع القنوات الحية وينتظر تفريغه.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';

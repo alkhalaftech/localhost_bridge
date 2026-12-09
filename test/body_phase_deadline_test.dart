@@ -98,7 +98,7 @@ class _Link {
       socket.add(bytes);
       socket.flush().catchError((Object _) {});
     } on Object {
-      // already refused and closed - the reply is the verdict
+      // رُفض وانقطع سلفاً — الرد هو الحكم
     }
   }
 
