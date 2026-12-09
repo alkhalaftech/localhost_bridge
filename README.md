@@ -565,10 +565,30 @@ impersonating server on the loopback never passes, and **a page that
 never verifies is not protected by this feature**.
 
 Streamed frames are signed individually over
-`r1-frame\n<pairingId>\n<correlationId>\n<frameNumber>\n<sha256 of the frame bytes>`
-with the number starting at 1 and no gaps per correlation id, the
-signature riding an SSE comment line (`: xbs <pairingId>.<signature>`)
-that `EventSource`-style parsers ignore. The final frame carries its own
+`r1-frame\n<pairingId>\n<correlationId>\n<frameNumber>\n<sha256 of the
+frame bytes>` with the number starting at 1 and no gaps per correlation
+id, the signature riding an SSE comment line (`: xbs
+<pairingId>.<signature>`) inside the frame itself, its value an HMAC
+over the exact bytes of the frame's `event:` and `data:` lines. One
+signed frame exactly as the wire carries it (the comment line closes the
+frame, before the blank line that separates frames):
+
+```
+event: progress
+data: {"step":1}
+: xbs <pairingId>.<signature>
+
+```
+
+**A page that verifies must read the stream with `fetch` and a streamed
+body reader - never the browser's `EventSource` interface.**
+`EventSource` drops comment lines outright, so the `: xbs` carrier never
+reaches a page reading through it, and it cannot send the POST command
+body the stream rides on. The package's own pages read it exactly that
+way: the browser lab's stream scenes (`test/browser_lab_test.dart`) read
+`fetch` plus `res.body.getReader()`, and the streaming example reads the
+same body line by line (`example/streaming_reply_and_channel.dart`).
+The final frame carries its own
 number, and **a stream that ends without its final signed frame is
 treated as a failure** - truncation never passes for completion.
 
