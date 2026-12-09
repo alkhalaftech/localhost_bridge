@@ -549,6 +549,33 @@ never enter the ledger. Turn the whole ledger off with
 `BridgeConfig.commandDedup: false` - the wire returns to executing
 every accepted command, letter for letter. See MIGRATION-0.2.0.md.
 
+### Reply signatures (paired)
+
+Every paired reply carries `X-Bridge-Signature: <pairingId>.<hmac>` - an
+HMAC-SHA-256 keyed by the decoded token bytes (the same derivation the
+request proof uses) over the string
+`r1\n<pairingId>\n<correlationId>\n<status>\n<sha256 of the reply body
+bytes>`, and the header joins `Access-Control-Expose-Headers` so the page
+can read it. The page verifies with WebCrypto and treats a reply without
+a correct signature as a failure, not a result - a forged answer from an
+impersonating server on the loopback never passes, and **a page that
+never verifies is not protected by this feature**.
+
+Streamed frames are signed individually over
+`r1-frame\n<pairingId>\n<correlationId>\n<frameNumber>\n<sha256 of the frame bytes>`
+with the number starting at 1 and no gaps per correlation id, the
+signature riding an SSE comment line (`: xbs <pairingId>.<signature>`)
+that `EventSource`-style parsers ignore. The final frame carries its own
+number, and **a stream that ends without its final signed frame is
+treated as a failure** - truncation never passes for completion.
+
+Rejections fired before a proof has been verified stay unsigned by
+design (signing them would hand an impersonator a signature channel
+with no identity), so the page builds no decision on an unsigned
+rejection; rejections after verification - and a stored replay - are
+signed like the reply and verify the same way. See MIGRATION-0.2.0.md,
+"How the page verifies a reply signature".
+
 ## The host-to-page channels (streaming replies and the WebSocket)
 
 Both channels are off by default; the default wire is byte-identical to
@@ -789,13 +816,17 @@ Three options extend where and how the bridge listens, plus the mobile
 lifecycle pair and the instance identity. Each option is off by default:
 the disarmed wire is letter identical to previous releases.
 
-**The optional `::1` listener** — `BridgeConfig.listenIPv6Loopback: true`
+**The `::1` listener (on by default)** — `BridgeConfig.listenIPv6Loopback`
 binds a second listener on `::1` (loopback IPv6, IPv6-only — never
-dual-stack) at the same port, and the local host authorities widen in the
-same start with the `[::1]:port` and bare `::1` spellings: a request
-naming them passes the Host gate only while that listener is actually
-bound. A host that cannot bind `::1` (IPv6 disabled) warns once and
-keeps serving on `127.0.0.1` alone.
+dual-stack) at the same port **and serves on it**, and the local host
+authorities widen in the same start with the `[::1]:port` and bare `::1`
+spellings: a request naming them passes the Host gate only while that
+listener is actually bound. The listener serves rather than
+accepting-and-closing connections (a browser whose connection is accepted
+then dropped never falls back to `127.0.0.1`). A host that cannot bind
+`::1` (IPv6 disabled) warns once and keeps serving on `127.0.0.1` alone.
+`BridgeConfig.listenIPv6Loopback: false` restores the dark `::1` of
+previous releases — with the squatter window the default closes.
 
 **The optional unix-socket listener** (Linux and macOS only) —
 `BridgeConfig.unixSocketDir: "/run/myapp"` also serves HTTP for local
@@ -1246,18 +1277,20 @@ repeat and carries no consequence is fine on a plain local HTTP server — the
 bridge's walls exist for the commands that must not run twice or from
 the wrong page.
 
-Addressing: the server binds `127.0.0.1` by default, so page code should
-use `127.0.0.1` — a `localhost` name can resolve to `::1` (IPv6), where
-nothing listens unless `BridgeConfig.listenIPv6Loopback` is armed, and
-another local program can listen on `::1` at the same port number while
-the bridge is running. The optional unix-socket listener
+Addressing: the server binds both loopback forms by default —
+`127.0.0.1` and `::1` — so page code can use either the `127.0.0.1`
+literal or a `localhost` name and land on the bridge either way. The
+opt-out (`BridgeConfig.listenIPv6Loopback: false`) leaves `::1` dark,
+and a dark `::1` can be claimed by another local program at the same
+port number while the bridge runs - senders should then use the
+literal `127.0.0.1`. The optional unix-socket listener
 (`BridgeConfig.unixSocketDir`) adds a filesystem transport for local
 CLI clients on Linux and macOS.
 
 ## Limits (by design)
 
-- Loopback only: `127.0.0.1` by default; the optional `::1` listener
-  (`BridgeConfig.listenIPv6Loopback`) and the optional unix-socket
+- Loopback only: `127.0.0.1` and `::1` by default; the optional
+  unix-socket listener
   listener (`BridgeConfig.unixSocketDir`, Linux/macOS) join only when
   armed — never a non-loopback or network-facing address.
 - The TLS transport bounds its own handshake window end to end: the

@@ -151,6 +151,19 @@
   it reads the standing `403 blocked_by_protection`, leaving the address
   free for a squatter to claim first. See MIGRATION-0.2.0.md for the
   opt-out and what changes on the wire.
+- Security: paired replies and streamed frames are signed. Every paired
+  HTTP reply carries `X-Bridge-Signature: <pairingId>.<hmac>` - an HMAC
+  by the decoded token bytes over the string `r1\n<pairingId>\n<correlationId>\n<status>\n<sha256
+  of the reply body bytes>` - and the header joins
+  `Access-Control-Expose-Headers`. Streamed frames sign `r1-frame` over
+  their own bytes with a sequence number from 1 (no gaps per correlation
+  id) and the final frame carries its own number: a stream ending without
+  its final signed frame is a failure, never a result. Rejections before
+  a proof has been verified stay unsigned by design; rejections after
+  verification are signed like replies, and a stored reply replays byte
+  for byte, signed like the original. The page verifies the signature
+  with WebCrypto (the lab pages and the example show it) - a page that
+  never verifies is not protected by the feature.
 - Security: a WebSocket channel holds no command seat before its
   credential. Credential-less channels wait in a small internal pool -
   8 channels in total, `maxSeatsPerOrigin` (default 4) per origin - and

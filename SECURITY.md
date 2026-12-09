@@ -129,6 +129,24 @@ the Host-authority check, the origin policy, and the token layer.
   budget exactly like an HTTP command; a quota refusal is one rejection
   frame and the channel stays open. The token-authenticated channel
   keeps its raw message wire.
+- **A forged or truncated answer on the reply path.** Every paired
+  reply carries `X-Bridge-Signature: <pairingId>.<hmac>` - an HMAC over
+  the string `r1\n<pairingId>\n<correlationId>\n<status>\n<sha256 of
+  the reply body bytes>`, keyed by the decoded token bytes, the exact
+  derivation the proof gate uses - and the header joins
+  `Access-Control-Expose-Headers` so the page can read it. Streamed
+  frames sign `r1-frame\n<pairingId>\n<correlationId>\n<frameNumber>\n
+  <sha256 of the frame bytes>`, numbered from 1 with no gaps per
+  correlation id, and the final frame carries its own number: a stream
+  that ends without its final signed frame is a failure, never a
+  result, so truncation cannot pass for completion. Rejections fired
+  before a proof has been verified stay unsigned by design - signing
+  them would hand an impersonator a signature channel with no identity
+  - while rejections after verification are signed like replies, and a
+  stored reply replays byte for byte, signed like the original. One
+  stated limit: the feature protects a page that verifies - a page
+  that never checks the reply signature is not protected by it, and
+  the lab pages and the example show the verification to copy.
 - **A hostile page probing the pairing door** — `POST /pair` and its
   preflight echo `Access-Control-Allow-Origin` for an origin
   `pairingQualified` admits alone; an unqualified origin gets no echo,
@@ -181,9 +199,19 @@ These are stated plainly so no host builds on a false assumption:
   token does not help, because the client sends the token to whatever
   answers on that port. The host's levers: a known, fixed port, and
   out-of-band verification of the responder if the deployment needs it.
-  The same port number is also free on `::1` while the bridge runs —
-  another local program can listen there, so senders should use the
-  literal `127.0.0.1`.
+  On the IPv6 loopback the default now closes that window: `start` binds
+  and serves `::1` beside `127.0.0.1`, so another local program can no
+  longer listen there while the bridge runs. The listener serves rather
+  than accepting connections and closing them on purpose — a browser
+  that gets a connection accepted and immediately dropped reads a
+  connection error and never falls back to `127.0.0.1`, while a refused
+  connection falls back and succeeds, so a decoy door would lock the
+  squatter and the legitimate page out together. The opt-out
+  (`BridgeConfig.listenIPv6Loopback: false`) restores the dark `::1`,
+  and its squatter window is stated beside the switch: with `::1` free,
+  another local program can listen there and receive what senders
+  address to the IPv6 loopback — senders should use the literal
+  `127.0.0.1`.
 - **Mobile host platforms.** On Android, every installed app can open the
   port and send any `Origin` it likes — the origin policy is not a
   barrier there at all, and the origin+token requirement with pairing is
@@ -511,11 +539,13 @@ on the roadmap. The names are the tests' real names.
 ## Binding and deployment notes
 
 - Bind stays `InternetAddress.loopbackIPv4`; the package never binds
-  `0.0.0.0`/`anyIPv4`. The IPv6 loopback listener is opt-in
-  (`BridgeConfig.listenIPv6Loopback`, off by default): when on, the
-  package binds `::1` on the same port and adds `[::1]:port` and `::1`
-  to the authority set in the same step, so the Host guard covers it;
-  with it off no IPv6 listener exists and those spellings are refused.
+  `0.0.0.0`/`anyIPv4`. The IPv6 loopback listener is on by default
+  (`BridgeConfig.listenIPv6Loopback`): the package binds `::1` on the
+  same port and adds `[::1]:port` and `::1` to the authority set in the
+  same step, so the Host guard covers it, and serves it - the loopback
+  IPv6 address is held by the bridge, not left free for a local
+  squatter. With the option explicitly off no IPv6 listener exists and
+  those spellings are refused.
 - The package stays dependency-free. The one process it ever spawns is
   the system `/bin/chmod` at its full path, run only when the optional
   unix-socket listener is armed (Linux and macOS) and only on the two

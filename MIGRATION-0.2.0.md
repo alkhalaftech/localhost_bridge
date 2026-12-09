@@ -302,6 +302,39 @@ if (outcome.isPending) {
 }
 ```
 
+### How the page verifies a reply signature
+
+Every paired reply now carries `X-Bridge-Signature: <pairingId>.<hmac>` -
+an HMAC-SHA-256 by the decoded token bytes (the same derivation the proof
+builder above uses) over the string `r1\n<pairingId>\n<correlationId>\n
+<status>\n<sha256 of the reply body bytes>` - and the header is exposed to
+the page through `Access-Control-Expose-Headers`. The page verifies with
+WebCrypto and treats a reply without a correct signature as a failure, not
+a result: a forged answer from an impersonating server on the loopback
+never passes.
+
+Streamed frames are signed individually over the string `r1-frame\n
+<pairingId>\n<correlationId>\n<frameNumber>\n<sha256 of the frame bytes>`
+with the frame number starting at 1 and no gaps per correlation id, the
+signature riding an SSE comment line (`: xbs <pairingId>.<signature>`)
+that `EventSource`-style parsers ignore; the final frame carries its own
+number, and a stream that ends without its final signed frame is treated
+as a failure, never a result - truncation cannot pass for completion.
+
+Rejections fired before a proof has been verified stay unsigned by
+design - signing them would hand an impersonator a signature channel with
+no identity - so the page builds no decision on an unsigned rejection; a
+rejection after verification (and a stored replay) is signed like the
+reply and verifies the same way.
+
+```js
+// The page-side verification, over the reply text and its status:
+const sigHeader = res.headers.get('x-bridge-signature');
+const ok = sigHeader && await verifyReplySig(
+    token, sigHeader, pairingId, correlationId, res.status, replyText);
+if (!ok) mark('reply failed signature verification - no decision');
+```
+
 ## The unix-socket option names a parent directory, and the bridge builds the private directory itself
 
 **What was:** `BridgeConfig.unixSocketPath` named the socket file's
