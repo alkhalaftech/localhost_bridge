@@ -2348,15 +2348,15 @@ async function verifyFrameSig(sigValue, frameNumber, frameText) {
       final pageServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(pageServer.close);
       pageServer.listen((request) async {
-          if (request.uri.path == '/cut-stream') {
-            // القطع: الإطاران الموقَّعان ثم إغلاق جهة الكتابة بلا إطار
-            // النتيجة — نهايةُ تدفقٍ صادقة المحاكاة للانقطاع
-            request.response.headers.set('content-type', 'text/event-stream');
-            request.response.add(utf8.encode(cutFrames.join()));
-            await request.response.flush();
-            await request.response.close();
-            return;
-          }
+        if (request.uri.path == '/cut-stream') {
+          // القطع: الإطاران الموقَّعان ثم إغلاق جهة الكتابة بلا إطار
+          // النتيجة — نهايةُ تدفقٍ صادقة المحاكاة للانقطاع
+          request.response.headers.set('content-type', 'text/event-stream');
+          request.response.add(utf8.encode(cutFrames.join()));
+          await request.response.flush();
+          await request.response.close();
+          return;
+        }
         request.response.headers.contentType = ContentType.html;
         request.response.write(cutPageOf());
         await request.response.close();
