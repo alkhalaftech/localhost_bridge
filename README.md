@@ -531,14 +531,17 @@ fingerprint over the request path and the exact body bytes.
 | 503 | `ledger_full` | Room was needed and no settled entry exists anywhere in the ledger to evict — every entry is still running — `Retry-After: 1`. |
 | 503 | `replay_memory_full` | The pairing replay memory is past its 4,096 cap with a 1,024-per-pairing share — no eviction; the newest proof refuses. |
 
-The ledger evicts settled entries, never running ones: a source's
-share of 256 evicts its own oldest settled entry, and the global cap
-of 4,096 evicts the oldest settled entry anywhere. **The stated
+The ledger evicts settled entries, never running ones: when a bound
+needs room - a source's share of 256 full or the global cap of 4,096
+full - the eviction passes run in order: a full share evicts its own
+oldest settled entry first, and when no settled entry was found in the
+share - its entries all still running, or the global cap the full bound
+with the share below its cap - the ledger-wide pass evicts the oldest
+settled entry anywhere, another source's included. **The stated
 cost:** a retry of a command whose entry was evicted executes that
-command again - from the same source after 256 newer commands, from
-other sources when other sources fill the global cap, or when a single
-source's whole share is still running and the ledger-wide pass evicts
-their oldest settled entry to serve the new command. Entries live
+command again - from the same source after 256 newer commands; from
+other sources whenever the ledger-wide pass reaches their settled
+entries. Entries live
 ten minutes on the ledger's own monotonic clock - independent of
 the wall clock - while the pairing replay memory keeps its separate
 120-second wall-clock window and refuses past its own 4,096 cap with

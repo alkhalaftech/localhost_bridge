@@ -281,11 +281,13 @@ These are stated plainly so no host builds on a false assumption:
   bounds itself by evicting settled entries, and an evicted entry cannot
   answer a later retry: a retry of a command whose entry was evicted
   executes that command again. From one source that happens only after
-  it sent 256 newer commands before retrying (the share evicts its own
-  oldest settled entry); from other sources it happens when other
-  sources fill the global cap - or when a single source's whole share
-  is still running - and the eviction reaches into their settled
-  entries. Both bounds refuse (`503 ledger_full`) only while
+  it sent 256 newer commands before retrying (a full share evicts its
+  own oldest settled entry first); from other sources it happens
+  whenever the ledger-wide pass reaches their settled entries - the pass
+  that runs when the share has no settled entry to give (its entries all
+  still running, or the global cap the full bound with the share below
+  its cap) and evicts the oldest settled entry anywhere. Both bounds
+  refuse (`503 ledger_full`) only while
   room was needed and no settled entry exists anywhere in the ledger
   to evict - a share whose entries are all still running does not
   refuse on its own: the ledger-wide pass evicts the oldest settled

@@ -360,15 +360,17 @@ class BridgeConfig {
   /// `409 duplicate_in_flight`; a reply whose stored form is over the
   /// 4 KiB storage bound settles as a verdict alone and its retry reads
   /// `409 duplicate_settled` - the command never runs twice either way.
-  /// The ledger is bounded by eviction, not refusal: a full per-source
-  /// share (256 live entries) evicts that source's oldest settled entry,
-  /// a full global cap (4,096) evicts the ledger-wide oldest settled
-  /// entry, and a running entry is never evicted - `503 ledger_full`
+  /// The ledger is bounded by eviction, not refusal: when a bound needs
+  /// room - the per-source share (256 entries) full or the global cap
+  /// (4,096) full - the eviction passes run in order: a full share evicts
+  /// its own oldest settled entry first, and when no settled entry was
+  /// found in the share - its entries all still running, or the global
+  /// cap the full bound with the share below its cap - the ledger-wide
+  /// pass evicts the oldest settled entry anywhere, another source's
+  /// included; a running entry is never evicted, and `503 ledger_full`
   /// answers only when a bound needed room and no settled entry exists
-  /// anywhere in the ledger to evict (a share whose entries are all
-  /// running does not refuse on its own: the ledger-wide pass evicts the
-  /// oldest settled entry of another source and serves the new command),
-  /// bounded in practice by the seat caps. Entries live
+  /// anywhere in the ledger to evict, bounded in practice by the seat
+  /// caps. Entries live
   /// 10 minutes on a monotonic clock - fixed, independent of
   /// `handlerTimeout` (the retry decision belongs to the client's own
   /// timeout, and `noHandlerTimeout` changes nothing here);

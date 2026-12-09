@@ -3885,8 +3885,9 @@ class LocalIntakeServer {
                   response,
                   code: 'ledger_full',
                   message:
-                      'The dedup ledger share is full of running entries - '
-                      'retry shortly',
+                      'The dedup ledger is full of running entries - no '
+                      'settled entry exists anywhere to evict - retry '
+                      'shortly',
                   bodyFullyRead: true,
                   signedAfterProof: proofVerified ? admission : null,
                   signedCorrelationId: correlationId,
@@ -5152,8 +5153,8 @@ class LocalIntakeServer {
           return _wsReplyOnce(
             ws,
             'ledger_full',
-            'The dedup ledger share is full of running entries - retry '
-                'shortly',
+            'The dedup ledger is full of running entries - no settled '
+                'entry exists anywhere to evict - retry shortly',
           );
       }
     }

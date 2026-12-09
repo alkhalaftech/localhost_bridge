@@ -39,12 +39,12 @@ the ledger's own monotonic clock - independent of the wall clock.
 When a source's share fills (256 entries), its own oldest settled entry
 is evicted to make room - so a retry of that evicted command executes
 it again; from one source that happens only after it sent 256 newer
-commands before retrying. When the global cap fills (4,096 entries),
-the oldest settled entry anywhere is evicted - so retries of other
-sources' old commands can execute again when many sources fill the cap,
-or when a single source's whole share is still running and the
-ledger-wide pass evicts their oldest settled entry to serve the new
-command.
+commands before retrying. When that pass finds no settled entry in the
+share - its entries all still running, or the global cap the full bound
+(4,096 entries) with the share below its cap - the ledger-wide pass
+evicts the oldest settled entry anywhere, so retries of other sources'
+old commands can execute again whenever that pass reaches their
+settled entries.
 Both bounds refuse (`503 ledger_full`) only while room was needed and
 no settled entry exists anywhere in the ledger to evict - a share
 whose entries are all still running does not refuse on its own: the

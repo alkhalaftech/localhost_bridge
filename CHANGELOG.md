@@ -10,14 +10,17 @@
   `409 correlation_id_reused`; a retry racing a still-running command
   reads `409 duplicate_in_flight`; a reply over the 4 KiB storage bound
   settles as a verdict alone and its retry reads `409 duplicate_settled`.
-  The ledger is bounded by eviction, not refusal: a source's share (256
-  entries) evicts its own oldest settled entry, the global cap (4,096)
-  evicts the oldest settled entry anywhere, and the stated cost is real -
-  a retry of a command whose entry was evicted executes it again (from
-  the same source after 256 newer commands, from other sources when other
-  sources fill the global cap - or when a single source's whole share is
-  still running and the ledger-wide pass evicts their oldest settled
-  entry to serve the new command). Entries live ten minutes on the
+  The ledger is bounded by eviction, not refusal: when a bound needs room
+  - the source's share (256 entries) full or the global cap (4,096) full -
+  the eviction passes run in order: a full share evicts its own oldest
+  settled entry first, and when no settled entry was found in the share -
+  its entries all still running, or the global cap the full bound with the
+  share below its cap - the ledger-wide pass evicts the oldest settled
+  entry anywhere, another source's included. A running entry is never
+  evicted, and the stated cost is real - a retry of a command whose entry
+  was evicted executes it again (from the same source after 256 newer
+  commands; from other sources whenever the ledger-wide pass reaches
+  their settled entries). Entries live ten minutes on the
   ledger's own monotonic clock - independent of the wall clock - and
   the pairing
   replay memory is a separate memory that refuses past its own cap
