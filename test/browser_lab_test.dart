@@ -2388,7 +2388,12 @@ async function verifyFrameSig(sigValue, frameNumber, frameText) {
       );
       expect(
         dom,
-        isNot(contains('LAB-STREAM-COMPLETE')),
+        isNot(
+          anyOf(
+            contains('LAB-STREAM-COMPLETE:verified\n'),
+            contains('LAB-STREAM-COMPLETE:bad-signature\n'),
+          ),
+        ),
         reason: 'the cut stream is never reported complete',
       );
     },

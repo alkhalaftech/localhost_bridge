@@ -56,6 +56,9 @@ Future<(int, Map<String, Object?>)> _command(
   try {
     final req = await client.openUrl('POST', Uri.parse('http://$host:$port/'));
     if (hostHeader != null) req.headers.set(HttpHeaders.hostHeader, hostHeader);
+    // السياسة المدرجة وحدها بلا توكن مسلّح: باب العبور هو الأصل المدرج
+    // حصراً — بلا ترويسة أصل يجيب رفض الأصل القائم أياً كان عنوان الطلب
+    req.headers.set('Origin', 'https://a.example');
     req.headers.set('X-Bridge-Token', _t64);
     req.headers.contentType = ContentType.json;
     req.add(utf8.encode('["PING"]'));

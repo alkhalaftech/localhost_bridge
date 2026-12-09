@@ -39,7 +39,8 @@ String _proof({
 }
 
 // تحقق قارئ الصفحة: قيمة الترويسة تفكك إلى المعرف والتوقيع والمفتاح
-// بايتات التوكن المفكوكة — النص السداسي لا بايتاته
+// بايتات التوكن المفكوكة — النص السداسي لا بايتاته، والجسم الموقَّع هو
+// جسم الرد المقروء من الشاهد لا جسم الطلب
 bool _verifiesWithKeyBytes({
   required String signatureHeader,
   required List<int> keyBytes,
@@ -94,7 +95,7 @@ Future<(IntakeProtection, String, String)> _paired() async {
   return (protection, out.token!, out.pairingId!);
 }
 
-Future<(int, Map<String, Object?>, Map<String, String>)> _pairedPost(
+Future<(int, Map<String, Object?>, Map<String, String>, String)> _pairedPost(
   LocalIntakeServer srv, {
   required int port,
   required String proof,
@@ -118,7 +119,12 @@ Future<(int, Map<String, Object?>, Map<String, String>)> _pairedPost(
     res.headers.forEach((name, values) {
       headers[name.toLowerCase()] = values.first;
     });
-    return (res.statusCode, jsonDecode(text) as Map<String, Object?>, headers);
+    return (
+      res.statusCode,
+      jsonDecode(text) as Map<String, Object?>,
+      headers,
+      text,
+    );
   } finally {
     client.close(force: true);
   }
@@ -144,7 +150,7 @@ void main() {
         pr.dispose();
         await srv.stop();
       });
-      final (status, _, headers) = await _pairedPost(
+      final (status, _, headers, replyText) = await _pairedPost(
         srv,
         port: port,
         proof: proof,
@@ -164,7 +170,7 @@ void main() {
           pairingId: pairingId,
           correlationId: 'sig-1',
           status: 200,
-          body: _body,
+          body: replyText,
         ),
         isTrue,
         reason:
@@ -198,7 +204,7 @@ void main() {
       pr.dispose();
       await srv.stop();
     });
-    final (status, _, headers) = await _pairedPost(
+    final (status, _, headers, replyText) = await _pairedPost(
       srv,
       port: port,
       proof: proof,
@@ -214,7 +220,7 @@ void main() {
         pairingId: pairingId,
         correlationId: 'sig-2',
         status: 200,
-        body: _body,
+        body: replyText,
       ),
       isFalse,
       reason:
@@ -228,7 +234,7 @@ void main() {
         pairingId: pairingId,
         correlationId: 'sig-2',
         status: 200,
-        body: _body,
+        body: replyText,
       ),
       isTrue,
       reason: 'and the real derivation still verifies',
@@ -252,7 +258,7 @@ void main() {
       pr.dispose();
       await srv.stop();
     });
-    final (status, _, headers) = await _pairedPost(
+    final (status, _, headers, replyText) = await _pairedPost(
       srv,
       port: port,
       proof: proof,
@@ -260,9 +266,12 @@ void main() {
     );
     expect(status, 200);
     final header = headers['x-bridge-signature']!;
-    // جسم مغاير بايتة واحدة عن الجسم الذي وُقّع: '["PING"]' → '["PINO"]'
-    final flipped = '["PINO"]';
-    expect(flipped.length, _body.length);
+    // جسم مغاير بايتة واحدة عن الجسم الموقَّع: آخر بايتة من جسم الرد
+    // المقروء تُقلب والطول باقياً
+    final flipped =
+        '${replyText.substring(0, replyText.length - 1)}'
+        '${String.fromCharCode(replyText.codeUnitAt(replyText.length - 1) ^ 1)}';
+    expect(flipped.length, replyText.length);
     expect(
       _expectedSignature(
         token: token,
@@ -282,7 +291,7 @@ void main() {
         signatureHeader: header,
         correlationId: 'sig-3',
         status: status,
-        body: _body,
+        body: replyText,
       ),
       header,
       reason: 'and the untouched body still verifies',
@@ -300,6 +309,9 @@ void main() {
     final srv = LocalIntakeServer(
       telemetry: const SilentTelemetry(),
       protection: pr,
+      // بث الردود خيار مسلَّح لا افتراضي: بغيره تُجهَل ترويسة الطلب
+      // ويبقى الرد الواحد فيصير العدّ إطاراً واحداً بلا تقدم
+      config: const BridgeConfig(allowStreamingReplies: true),
       onCommand: (cmd) async {
         executions++;
         cmd.progress?.call({'step': 1});
@@ -380,6 +392,9 @@ void main() {
     final srv = LocalIntakeServer(
       telemetry: const SilentTelemetry(),
       protection: pr,
+      // بث الردود خيار مسلَّح لا افتراضي: بغيره لا إطار تقدم على السلك
+      // أصلاً فيفشل العثور على إطار الحدث
+      config: const BridgeConfig(allowStreamingReplies: true),
       onCommand: (cmd) async {
         cmd.progress?.call({'tick': 1});
         return const CommandOutcome(ok: true, data: {'done': true});
@@ -464,7 +479,7 @@ void main() {
       });
       // قبل التحقق: إثبات مغشوش يفشل عند الإسقاط فيُرد بلا ترويسة
       // توقيع إطلاقا — قناة توقيع بلا هوية لا تُفتح
-      final (preStatus, preBody, preHeaders) = await _pairedPost(
+      final (preStatus, preBody, preHeaders, _) = await _pairedPost(
         srv,
         port: port,
         proof: tampered,
@@ -477,8 +492,16 @@ void main() {
         isFalse,
         reason: 'a refusal before proof verification carries no signature',
       );
-      // بعد التحقق: الأول محبوس والمعرف نفسه يعاد فيصير الجاري 409
-      // موقَّعاً كالرد
+      // بعد التحقق: كل طلب إثباتٌ جديد بطابع جديد — مفتاح إعادة
+      // الإثبات (المعرف.الطابع.التوقيع) يُسجَّل عند التسوية فيصطدم
+      // الطابع المعاد عند الإسقاط، والسجل الخادمي بمفتاحه (الهوية.
+      // المعرف.البصمة) لا بالإثبات فيبقى سباق الجاري حياً بالمعرف
+      // نفسه وإثباتين
+      final gateProof = _proof(
+        token: token,
+        pairingId: pairingId,
+        correlationId: 'sig-gate',
+      );
       final held = _pairedPost(
         srv,
         port: port,
@@ -489,10 +512,10 @@ void main() {
       while (executions < 1) {
         await Future<void>.delayed(const Duration(milliseconds: 5));
       }
-      final (gateStatus, gateBody, gateHeaders) = await _pairedPost(
+      final (gateStatus, gateBody, gateHeaders, gateText) = await _pairedPost(
         srv,
         port: port,
-        proof: proof,
+        proof: gateProof,
         correlationId: 'sig-gate',
       );
       expect(gateStatus, 409);
@@ -512,13 +535,13 @@ void main() {
           pairingId: pairingId,
           correlationId: 'sig-gate',
           status: 409,
-          body: '["PING"]',
+          body: gateText,
         ),
         isTrue,
         reason: 'the 409 signature verifies over its own body and status',
       );
       firstInFlight.complete();
-      final (heldStatus, _, _) = await held;
+      final (heldStatus, _, _, _) = await held;
       expect(heldStatus, 200);
       // والعمل مرة واحدة: المحبوس خُدم والمنتفخ رُفض
       expect(executions, 1);
@@ -548,7 +571,7 @@ void main() {
         pr.dispose();
         await srv.stop();
       });
-      final (firstStatus, firstBody, firstHeaders) = await _pairedPost(
+      final (firstStatus, firstBody, firstHeaders, _) = await _pairedPost(
         srv,
         port: port,
         proof: proof,
@@ -556,10 +579,22 @@ void main() {
       );
       expect(firstStatus, 200);
       final firstHeader = firstHeaders['x-bridge-signature']!;
-      final (replayStatus, replayBody, replayHeaders) = await _pairedPost(
+      // الإعادة بإثبات جديد بطابع جديد بالمعرف نفسه: السجل الخادمي
+      // بمفتاحه لا بالإثبات فيقرأ الحكم المخزَّن بدل رفض إعادة الطابع
+      final replayProof = _proof(
+        token: token,
+        pairingId: pairingId,
+        correlationId: 'sig-store',
+      );
+      final (
+        replayStatus,
+        replayBody,
+        replayHeaders,
+        replayText,
+      ) = await _pairedPost(
         srv,
         port: port,
-        proof: proof,
+        proof: replayProof,
         correlationId: 'sig-store',
       );
       expect(replayStatus, 200);
@@ -589,7 +624,7 @@ void main() {
           pairingId: pairingId,
           correlationId: 'sig-store',
           status: 200,
-          body: _body,
+          body: replayText,
         ),
         isTrue,
         reason: 'and the replayed signature still verifies',
