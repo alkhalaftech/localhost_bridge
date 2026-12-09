@@ -345,8 +345,8 @@ void main() {
       final headerPairingId = value.substring(0, dot);
       final signature = value.substring(dot + 1);
       expect(headerPairingId, pairingId);
-      // The signed part ends with its own newline: everything before
-      // the signature line, exactly as the server signed it
+      // الجزء الموقَّع ينتهي بسطر جديد خاص به: كل ما قبل
+      // سطر التوقيع، تماماً كما وقّعه الخادم
       final signedPart = frames[i].substring(0, frames[i].indexOf(': xbs '));
       final frameSha = hexEncode(sha256(utf8.encode(signedPart)));
       final event = signedPart.split('\n').first;

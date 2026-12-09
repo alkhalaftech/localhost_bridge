@@ -813,8 +813,9 @@ final bridge = LocalIntakeServer(
 ## The listeners, the lifecycle, and the health page
 
 Three options extend where and how the bridge listens, plus the mobile
-lifecycle pair and the instance identity. Each option is off by default:
-the disarmed wire is letter identical to previous releases.
+lifecycle pair and the instance identity. In this release the `::1`
+listener is armed by default; the other two options stay off by default
+and their disarmed wire is letter identical to previous releases.
 
 **The `::1` listener (on by default)** — `BridgeConfig.listenIPv6Loopback`
 binds a second listener on `::1` (loopback IPv6, IPv6-only — never
