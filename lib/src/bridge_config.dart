@@ -19,7 +19,7 @@ class BridgeConfig {
     this.maxConcurrentRequests = 16,
     this.maxSeatsPerOrigin = defaultMaxSeatsPerOrigin,
     this.maxOpenConnections = 0,
-    this.listenIPv6Loopback = false,
+    this.listenIPv6Loopback = true,
     this.unixSocketDir,
     this.securityContext,
     this.tlsHandshakeTimeout = defaultTlsHandshakeTimeout,
@@ -111,16 +111,24 @@ class BridgeConfig {
   /// negative value throws [ArgumentError] at server construction.
   final int maxOpenConnections;
 
-  /// The optional `::1` (loopback IPv6) listener - when true, `start`
-  /// binds a second listener on `InternetAddress.loopbackIPv6` at the same
-  /// port (IPv6-only, never dual-stack: the IPv4 side keeps its own
-  /// listener), and the local host authorities widen in the same start
-  /// with the `[::1]:port` and bare `::1` spellings - a request naming
-  /// them passes the Host gate only while the listener is actually bound,
-  /// and a start on a host that cannot bind `::1` warns once and continues
-  /// on `127.0.0.1` alone. `false` (the default) keeps the listener and
-  /// the authority set exactly as before: nothing listens on `::1`, and a
-  /// request whose Host names it reads `403 blocked_by_protection`.
+  /// The `::1` (loopback IPv6) listener - on by default: `start` binds a
+  /// second listener on `InternetAddress.loopbackIPv6` at the same port
+  /// (IPv6-only, never dual-stack: the IPv4 side keeps its own listener)
+  /// and serves on it - the same transport, the same wire - and the local
+  /// host authorities widen in the same start with the `[::1]:port` and
+  /// bare `::1` spellings; a request naming them passes the Host gate only
+  /// while the listener is actually bound, and a start on a host that
+  /// cannot bind `::1` warns once and continues on `127.0.0.1` alone. The
+  /// listener serves rather than accepting connections and closing them:
+  /// a browser that tries `::1` first reads a connection error when a door
+  /// accepts and immediately drops it and never falls back to
+  /// `127.0.0.1`, while a refused connection falls back and succeeds - an
+  /// accept-then-close decoy would lock the squatter and the legitimate
+  /// page out together. `false` keeps `::1` dark exactly as the previous
+  /// default: nothing binds it, the authority set keeps the IPv4 forms,
+  /// and a request whose Host names it reads `403 blocked_by_protection` -
+  /// leaving the address free for a squatter to claim first, which locks
+  /// the same pages out the other way.
   /// [LocalIntakeServer.pause] and `resume` rebind both listeners.
   final bool listenIPv6Loopback;
 

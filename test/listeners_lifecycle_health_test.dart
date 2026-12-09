@@ -216,8 +216,11 @@ void main() {
           'reads the standing method gate, not the 403 refusal',
     );
     await r.srv.stop();
-    // مطفأً المجموعة تبقى حرفا كما هي: Host بذاته يُرد 403
-    final off = await rig();
+    // مطفأً صراحةً المجموعة تبقى حرفا كما هي: Host بذاته يُرد 403 —
+    // الافتراضي نفسه صار يسلح المستمع فالإطفاء هنا قرار معلن لا غياب
+    final off = await rig(
+      config: const BridgeConfig(listenIPv6Loopback: false),
+    );
     addTearDown(off.srv.stop);
     final (refusedResp, refusedBody) = await get(
       '127.0.0.1',

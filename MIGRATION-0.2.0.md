@@ -374,3 +374,41 @@ import 'package:localhost_bridge/localhost_bridge.dart';
 final token = generateBridgeToken();
 protection.update(token: token);
 ```
+
+## The bridge listens on the IPv6 loopback `::1` by default
+
+**What was:** `::1` was dark by default - the bridge bound `127.0.0.1`
+alone, its Host authority set carried the IPv4 forms only, and a request
+whose Host named `::1` read `403 blocked_by_protection`. Pages naming
+`localhost` worked only when the browser's `localhost` resolved to
+`127.0.0.1`, and the unbound `::1` address stayed free for another local
+process to claim - a squatter holding `::1` accepts the connections the
+page sends to the `localhost` name and the bridge never sees them.
+
+**What is now:** `start` binds a second listener on `::1` at the same
+port (IPv6-only, never dual-stack: the IPv4 side keeps its own listener)
+and serves on it - the same transport, the same wire - and the Host
+authorities widen with the `[::1]:port` and bare `::1` spellings in the
+same start. The listener is the real serving door, never an
+accept-then-close decoy: a browser that tries `::1` first reads a
+connection error when a door accepts and immediately drops it and does
+not fall back to `127.0.0.1`, while a refused connection falls back and
+succeeds - so the squatter and the legitimate page are served by the
+bridge itself. A host that cannot bind `::1` warns once and continues on
+`127.0.0.1` alone.
+
+**The opt-out, plainly:** pass `listenIPv6Loopback: false` and the
+previous default is restored letter for letter - nothing binds `::1`,
+the authority set keeps the IPv4 forms, and a request whose Host names
+`::1` reads the standing `403 blocked_by_protection`. Turning the
+listener off re-opens the squatter window this default closes: an
+unbound `::1` is again free for another local process to claim first.
+Local pages, listeners, and pause/resume rebind both doors together.
+
+```dart
+final srv = LocalIntakeServer(
+  // keep ::1 dark - the 0.1.x default, with the squatter window above
+  config: const BridgeConfig(listenIPv6Loopback: false),
+  ...
+);
+```

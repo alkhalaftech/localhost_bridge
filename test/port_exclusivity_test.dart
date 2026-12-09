@@ -1,4 +1,5 @@
-// حصرية المنفذ أثناء استماع الجسر: الربط يجري على 127.0.0.1 وحده بلا علم
+// حصرية المنفذ أثناء استماع الجسر (وضع الإطفاء الصريح للمستمع السادس:
+// listenIPv6Loopback: false): الربط يجري على 127.0.0.1 وحده بلا علم
 // مشاركة (HttpServer.bind الافتراضي shared:false — local_intake_server.dart
 // مرجع الربط الواحد)، فمستمع ثانٍ على العنوان نفسه يفشل من isolate مستقل
 // بعلم المشاركة وبدونه — SocketException هو IOException الوحيد المتوقع هنا
@@ -54,6 +55,10 @@ Future<bool> _ipv6LoopbackAvailable() async {
 }
 
 LocalIntakeServer _bridge() => LocalIntakeServer(
+  // عقد هذا الملف يدقق وضع الإطفاء الصريح (listenIPv6Loopback: false)
+  // حيث يربط الجسر 127.0.0.1 وحده — الافتراضي الجديد يسلح ::1 ويخدمه
+  // وشاهدُه في ipv6_port_reserve_test.dart
+  config: const BridgeConfig(listenIPv6Loopback: false),
   onCommand: (_) async => const CommandOutcome(ok: true),
   telemetry: const SilentTelemetry(),
   correlationIdGenerator: () => 'port-excl',

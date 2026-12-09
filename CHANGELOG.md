@@ -136,6 +136,21 @@
   pairing proofs derive their HMAC key from the token's raw bytes, so
   only the generator shape can ever match a request. See
   MIGRATION-0.2.0.md for the kept-working rule and the rotation line.
+- **Breaking (Behavior): the bridge listens on the IPv6 loopback `::1` by
+  default** - `start` binds a second IPv6-only listener on `::1` at the
+  same port and serves on it (the same transport, the same wire), and the
+  Host authorities widen with the `[::1]:port` and bare `::1` spellings in
+  the same start, so pages naming `localhost` work over either loopback.
+  The listener is the real serving door, never an accept-then-close decoy:
+  a browser that tries `::1` first reads a connection error when a door
+  accepts and immediately drops it and does not fall back to `127.0.0.1`,
+  while a refused connection falls back and succeeds. A host that cannot
+  bind `::1` warns once and continues on `127.0.0.1` alone. Turn it off
+  with `BridgeConfig(listenIPv6Loopback: false)` - nothing binds `::1`,
+  the authority set keeps the IPv4 forms, and a request whose Host names
+  it reads the standing `403 blocked_by_protection`, leaving the address
+  free for a squatter to claim first. See MIGRATION-0.2.0.md for the
+  opt-out and what changes on the wire.
 - Security: a WebSocket channel holds no command seat before its
   credential. Credential-less channels wait in a small internal pool -
   8 channels in total, `maxSeatsPerOrigin` (default 4) per origin - and
