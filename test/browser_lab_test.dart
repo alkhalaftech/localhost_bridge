@@ -851,10 +851,11 @@ const Duration _browserCaptureCeiling = Duration(seconds: 30);
 const Duration _browserRunWait = Duration(seconds: 90);
 
 // مهلة أمان حاجز التحليل الحقيقي (سكربت /hold.js في خادم مختبر القناة
-// المقترنة): فوق صمّام القصة ذاته (خمس عشرة ثانية) كي يُسبق إفراجُه
-// دوماً في قصةٍ تعلّقت، ودون سقف الالتقاط (ثلاثون ثانية) كي يقعَ حدثُ
-// load ويُلتقطَ الـDOMُ قبل أن يقطعَ السقفُ الجولةَ — إن ماتت القصةُ
-// قبل أن تعلنَ نهايتَها فرُحلُّ الحاجزِ صادقٌ مسمّى لا تعليقٌ صامت
+// المقترنة وفي مشهد التدفق المقترن): فوق صمّام القصة ذاته (خمس عشرة
+// ثانية) كي يُسبق إفراجُه دوماً في قصةٍ تعلّقت، ودون سقف الالتقاط
+// (ثلاثون ثانية) كي يقعَ حدثُ load ويُلتقطَ الـDOMُ قبل أن يقطعَ
+// السقفُ الجولةَ — إن ماتت القصةُ قبل أن تعلنَ نهايتَها فرُحلُّ
+// الحاجزِ صادقٌ مسمّى لا تعليقٌ صامت
 const Duration _holdSafetyTimeout = Duration(seconds: 25);
 
 /// The one budget of every browser scene: above the whole wait of the largest
@@ -2481,9 +2482,10 @@ async function verifyFrameSig(tokenHex, pairingId, sigValue, frameNumber, frameT
 
 (async () => {
   mark('LAB-SSTREAM-PAGE:' + location.origin);
-  // مثبّت الزمن الافتراضي كما في مشهدَي القناة: الجلب المعلق يمسك
-  // الساعة حتى تعبر علامات القصة فتُلتقط الـDOMُ بعد كلها
-  const waiter = fetch('/stream-wait').catch(function () {});
+  // طور الاقتران والتدفق على قصته القائمة: الصفحة كلها على الزمن
+  // الحقيقي في هذا المشهد فلا ميزانية زمن افتراضي ولا ساعة محجوزة
+  // تردّ إرسالاً، وكل علامات القصة تسبق حدث load بحاجز التحليل
+  // الحقيقي في متن الصفحة (سكربت /hold.js)
   try {
     // الاقتران بالرمز المعروض على قصته القائمة: 202 أولاً ثم التوكن
     // على الإعادة المحدودة
@@ -2586,12 +2588,15 @@ async function verifyFrameSig(tokenHex, pairingId, sigValue, frameNumber, frameT
   } catch (browserError) {
     mark('LAB-SSTREAM:THREW');
   }
-  // إعلان نهاية القصة يحرر المعين فيقع load بعد علاماتها كلها
-  await fetch('/stream-done').catch(function () {});
-  await waiter;
   mark('LAB-SSTREAM-END');
+  // إعلانُ نهايةِ القصةِ بعدَ علامتِها الختاميةِ مباشرةً: لا يُفرَجُ
+  // عن حاجزِ التحليلِ الحقيقي (/hold.js) إلا به، فلا يمكن أن يقعَ
+  // حدثُ load قبل أن تكونَ علاماتُ القصةِ كلُّها في الـDOMِ — ولا
+  // حاجةَ لانتظارِ جوابِ الإعلانِ نفسِه هنا
+  await fetch('/stream-done').catch(function () {});
 })();
 </script>
+<script src="/hold.js"></script>
 </body>
 </html>
 ''';
@@ -2631,18 +2636,32 @@ async function verifyFrameSig(tokenHex, pairingId, sigValue, frameNumber, frameT
     final offer = protection.startPairing();
     final html = pairedStreamPageOf(bridgePort: bridgePort, code: offer.code);
     final storyDone = Completer<void>();
+    // سجلُّ الحقيقة منفصلٌ عن سقفِ الأمانِ المسمّى: هل حُرِّرَ الحاجزُ
+    // بالمهلةِ لا بإعلانِ القصةِ نهايتَها؟ القصةُ الحيةُ تعلنُ نهايتَها
+    // فيُحرَّرُ الحاجزُ بها حصراً، وسقفُ الأمانِ (_holdSafetyTimeout)
+    // حرّاسُ ما ماتَ قبلَ إعلانِه لا طريقُ النجاح
+    var holdReleasedBySafetyTimeout = false;
     pageServer.listen((request) async {
-      if (request.uri.path == '/stream-wait') {
-        // مثبّت الزمن الافتراضي كما في مشهدَي القناة: الجلب المعلق
-        // يمسك الساعة حتى تعبر علامات القصة (أو مهلة حقيقية تحررها
-        // فالفشل صادق لا معلق)
+      if (request.uri.path == '/hold.js') {
+        // حاجزُ التحليلِ الحقيقي بنمطِ مختبرِ القناةِ المقترنة: سكربتُ
+        // متنِ الصفحة بلا async ولا defer لا يُجابُ حتى تعلنَ القصةُ
+        // نهايتَها (/stream-done) أو تنقضيَ مهلةُ الأمانِ المسمّاة
+        // (_holdSafetyTimeout) — فلا يقعُ حدثُ load ولا يُلتقطُ الـDOMُ
+        // قبلَ علاماتِ القصة، والقصةُ كلُّها بالزمنِ الحقيقي
         try {
-          await storyDone.future.timeout(const Duration(seconds: 20));
+          await storyDone.future.timeout(_holdSafetyTimeout);
         } on TimeoutException {
-          // القصة لم تعلن نهايتها: حرر الجلب ليكمل المتصفح بالفشل
+          // القصةُ لم تعلنْ نهايتَها أبداً (ماتت قبل إعلانها): سجِّل
+          // الحقيقةَ ثم حرِّرِ السكربتَ كي يقعَ load ويُلتقطَ الـDOMُ
+          // بما فيه ما وصلَ من علاماتٍ — الفشلُ صادقٌ لا معلّق،
+          // والشاهدُ تحتَ يجعلُ هذا الطريقَ أحمرَ لا ناجحاً
+          holdReleasedBySafetyTimeout = true;
         }
-        request.response.headers.contentType = ContentType.json;
-        request.response.write('{"waited":true}');
+        request.response.headers.contentType = ContentType(
+          'text',
+          'javascript',
+        );
+        request.response.write('// the story announced its end\n');
         await request.response.close();
         return;
       }
@@ -2666,8 +2685,22 @@ async function verifyFrameSig(tokenHex, pairingId, sigValue, frameNumber, frameT
       await _dumpDom(
         'http://127.0.0.1:${pageServer.port}/',
         'j18-paired-stream-dom.txt',
-        virtualTimeBudgetMs: 60000,
+        virtualTime: false,
       ),
+    );
+    // شاهدُ تحريرِ الحاجز من جهةِ Dartِ: سجلُّ الحقيقةِ (هل حرَّرتِ
+    // المهلةُ الحاجزَ؟) وسقفُ الأمانِ (_holdSafetyTimeout) شاهدان
+    // منفصلان — الأولُ يحرسُ أنَّ القصةَ الحيةَ هي من أفرجت عن
+    // الحاجزِ بإعلانها نهايتَها، والثانيُ حرّاسُ القصةِ الميتةِ
+    // بأحمرٍ مسمّى لا بنجاحٍ عبرَ المهلة
+    expect(
+      holdReleasedBySafetyTimeout,
+      isFalse,
+      reason:
+          'the hold barrier was released by the story announcing its '
+          'end, never by the safety timeout - a timeout release would '
+          'mean the story stalled and this DOM was read mid-story, '
+          'and the truth record names that apart from the ceiling',
     );
     expect(
       dom,
