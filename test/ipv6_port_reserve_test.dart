@@ -30,13 +30,18 @@ Future<bool> _ipv6LoopbackAvailable() async {
   }
 }
 
-LocalIntakeServer _bridge({bool listenV6 = true}) => LocalIntakeServer(
+/// [listenV6] null rides the product default on purpose: the first two
+/// witnesses must redden if the default alone reverts, and only the
+/// opt-out counter passes the explicit false.
+LocalIntakeServer _bridge({bool? listenV6}) => LocalIntakeServer(
   onCommand: (_) async => const CommandOutcome(ok: true),
   telemetry: const SilentTelemetry(),
   correlationIdGenerator: () => 'ipv6-port',
   protection: IntakeProtection(telemetry: const SilentTelemetry())
     ..update(policy: OriginPolicy(allowed: ['https://a.example'])),
-  config: BridgeConfig(listenIPv6Loopback: listenV6),
+  config: listenV6 == null
+      ? const BridgeConfig()
+      : BridgeConfig(listenIPv6Loopback: listenV6),
 );
 
 /// A tokened POST read to the end, dialing [host] with an optional Host
