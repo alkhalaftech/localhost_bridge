@@ -564,12 +564,13 @@ a correct signature as a failure, not a result - a forged answer from an
 impersonating server on the loopback never passes, and **a page that
 never verifies is not protected by this feature**.
 
-Streamed frames are signed individually over
+Streamed frames are signed individually: the signature is an HMAC over
 `r1-frame\n<pairingId>\n<correlationId>\n<frameNumber>\n<sha256 of the
 frame bytes>` with the number starting at 1 and no gaps per correlation
-id, the signature riding an SSE comment line (`: xbs
-<pairingId>.<signature>`) inside the frame itself, its value an HMAC
-over the exact bytes of the frame's `event:` and `data:` lines. One
+id, where the frame bytes are the frame's `event:` and `data:` lines
+exactly as sent, each with its closing `\n` - everything in the frame
+before the comment line. The signature rides an SSE comment line (`: xbs
+<pairingId>.<signature>`) inside the frame itself. One
 signed frame exactly as the wire carries it (the comment line closes the
 frame, before the blank line that separates frames):
 

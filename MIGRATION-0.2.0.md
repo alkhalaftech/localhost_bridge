@@ -316,10 +316,15 @@ never passes.
 Streamed frames are signed individually over the string `r1-frame\n
 <pairingId>\n<correlationId>\n<frameNumber>\n<sha256 of the frame bytes>`
 with the frame number starting at 1 and no gaps per correlation id, the
-signature riding an SSE comment line (`: xbs <pairingId>.<signature>`)
-that `EventSource`-style parsers ignore; the final frame carries its own
-number, and a stream that ends without its final signed frame is treated
-as a failure, never a result - truncation cannot pass for completion.
+frame bytes being the frame's `event:` and `data:` lines exactly as sent,
+each with its closing `\n`. The signature rides an SSE comment line
+(`: xbs <pairingId>.<signature>`) inside the frame, after those lines, so
+a page that verifies reads the stream with `fetch` and a streamed body
+reader - the browser's `EventSource` drops comment lines and never hands
+the signature over (README shows one signed frame as the wire carries
+it). The final frame carries its own number, and a stream that ends
+without its final signed frame is treated as a failure, never a result -
+truncation cannot pass for completion.
 
 Rejections fired before a proof has been verified stay unsigned by
 design - signing them would hand an impersonator a signature channel with
