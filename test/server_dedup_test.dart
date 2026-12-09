@@ -770,9 +770,9 @@ void main() {
         }
         expect(
           h.executed,
-          258,
+          260,
           reason:
-              '256 pinned + the fresh command '
+              'the two stranger runs + 256 pinned + the fresh command '
               '+ the evicted stranger retry',
         );
       } finally {
