@@ -1290,9 +1290,8 @@ CLI clients on Linux and macOS.
 ## Limits (by design)
 
 - Loopback only: `127.0.0.1` and `::1` by default; the optional
-  unix-socket listener
-  listener (`BridgeConfig.unixSocketDir`, Linux/macOS) join only when
-  armed — never a non-loopback or network-facing address.
+  unix-socket listener (`BridgeConfig.unixSocketDir`, Linux/macOS) join
+  only when armed — never a non-loopback or network-facing address.
 - The TLS transport bounds its own handshake window end to end: the
   first full TLS record is gated — a non-handshake first byte and an
   over-cap declared length are cut at once with no bytes sent back —
