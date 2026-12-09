@@ -250,6 +250,27 @@ String pairProof({
   return '$pairingId.$stamp.$signature';
 }
 
+// تحقق توقيع الرد بمشتق مفتاح الإثبات نفسه (البايتات المفكوكة من
+// التوكن): الرد بلا توقيع صحيح فشلٌ لا نتيجة — والمتوقع يُحسب فوق
+// نص جسم الرد كما قرأته الصفحة لا فوق جسم الطلب
+/// The expected reply signature, read as `<pairingId>.<hex hmac>` over
+/// the r1 string (pairing id, correlation id, status, sha256 of the
+/// reply body bytes) - keyed by the decoded token bytes, the exact
+/// derivation the proof builder above uses.
+String _replySignatureExpected({
+  required String signatureHeader,
+  required String pairedTokenHex,
+  required String correlationId,
+  required int status,
+  required String body,
+}) {
+  final pairingId = signatureHeader.substring(0, signatureHeader.indexOf('.'));
+  final canonical =
+      'r1\n$pairingId\n$correlationId\n$status\n'
+      '${_hex(_sha256(utf8.encode(body)))}';
+  return '$pairingId.${_hex(_hmacSha256(_hexBytes(pairedTokenHex), utf8.encode(canonical)))}';
+}
+
 /// One round trip from the page's seat: real request in, status and body
 /// out - the checks below read the wire, never the handler's mind.
 Future<(int status, String body, HttpClientResponse reply)> _send(
@@ -433,7 +454,7 @@ Future<bool> _runSelfCheck() async {
       ),
       'X-Correlation-Id': 'pair-check-1',
     };
-    final (signedStatus, signedBody, _) = await _send(
+    final (signedStatus, signedBody, signedReply) = await _send(
       client,
       port,
       path: '/',
@@ -446,8 +467,30 @@ Future<bool> _runSelfCheck() async {
       signedStatus == 200 && signedBody.contains('"ok":true'),
       'answered $signedStatus ${signedBody.trim()}',
     );
+    // تحقق توقيع الرد بمشتق مفتاح الإثبات نفسه: الرد بلا توقيع صحيح
+    // فشلٌ لا نتيجة — والصفحة الحقيقية تقرأه من Access-Control-Expose-Headers
+    final replySigHeader = signedReply.headers.value('x-bridge-signature');
+    // سطر التوقيع الأخير هو SHA-256 بايتات جسم الرد لا جسم الطلب —
+    // والمتوقع هنا يُحسب فوق نص جسم الرد كما قرأه الصفحة
+    final replySigExpected = replySigHeader == null
+        ? null
+        : _replySignatureExpected(
+            signatureHeader: replySigHeader,
+            pairedTokenHex: '${paired['token']}',
+            correlationId: 'pair-check-1',
+            status: signedStatus,
+            body: signedBody,
+          );
+    check(
+      'the paired reply carries a signature that verifies with the '
+          'proof key derivation',
+      replySigHeader != null &&
+          replySigExpected != null &&
+          replySigHeader == replySigExpected,
+      'header ${replySigHeader ?? 'absent'}',
+    );
 
-    final (replayStatus, replayBody, _) = await _send(
+    final (replayStatus, replayBody, replayReply) = await _send(
       client,
       port,
       path: '/',
@@ -460,6 +503,55 @@ Future<bool> _runSelfCheck() async {
           'pair_signature_replay',
       replayStatus == 403 && replayBody.contains('pair_signature_replay'),
       'answered $replayStatus ${replayBody.trim()}',
+    );
+    // رفضُ ما بعد تحقق الإثبات (انقلاب التسوية أو الإعادة) موقَّع
+    // كالرد فيتحققه المتصفح كذلك
+    // رفضُ الإعادة يُكشف عند الإسقاط (قبل تحقق الإثبات من جديد) فهو
+    // بلا توقيع بتصميم الطريقة — والصفحة لا تبني عليه قراراً
+    final replaySigHeader = replayReply.headers.value('x-bridge-signature');
+    check(
+      'the replay refusal is a projection-time refusal and stays unsigned',
+      replayStatus == 403 && replaySigHeader == null,
+      'header ${replaySigHeader ?? 'absent'}',
+    );
+    // والرد الخاطئ (رفضُ المعالج للأمر المجهول) بعد التحقق ردٌ موقَّع
+    // يتحقق بمشتق الإثبات ذاته — وسطر التوقيع الأخير فوق بايتات جسم
+    // الرد (نص الخطأ كما قرأته الصفحة) لا فوق جسم الطلب
+    const errorCommand = '["NOPE"]';
+    final errorProof = pairProof(
+      pairingId: '${paired['pairingId']}',
+      pairedTokenHex: '${paired['token']}',
+      method: 'POST',
+      path: '/',
+      correlationId: 'pair-check-2',
+      body: errorCommand,
+    );
+    final (errorStatus, errorBody, errorReply) = await _send(
+      client,
+      port,
+      path: '/',
+      origin: _demoPageOrigin,
+      body: errorCommand,
+      headers: {
+        'X-Bridge-Pairing': errorProof,
+        'X-Correlation-Id': 'pair-check-2',
+      },
+    );
+    final errorSigHeader = errorReply.headers.value('x-bridge-signature');
+    check(
+      'an error outcome reply is signed like the reply and verifies',
+      errorStatus == 500 &&
+          errorBody.contains('unknown_command') &&
+          errorSigHeader != null &&
+          _replySignatureExpected(
+                signatureHeader: errorSigHeader,
+                pairedTokenHex: '${paired['token']}',
+                correlationId: 'pair-check-2',
+                status: errorStatus,
+                body: errorBody,
+              ) ==
+              errorSigHeader,
+      'status $errorStatus header ${errorSigHeader ?? 'absent'}',
     );
   } finally {
     client.close(force: true);
