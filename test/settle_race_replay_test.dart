@@ -120,6 +120,27 @@ Future<(int, Map<String, Object?>)> _post(
   }
 }
 
+// رحلة رفض محايدة السعة: أصل خارج السياسة بلا ترويسة إثبات فيُرفض
+// قبل أن يسجل القبول شيئاً — واكتمال ردها حاجزُ تصريف حتمي يجبر
+// حلقة الأحداث على صرف أحداث بايتات الحابسين المنزلة قبلها
+Future<int> _probe(int port) async {
+  final client = HttpClient();
+  try {
+    final req = await client.openUrl(
+      'POST',
+      Uri.parse('http://127.0.0.1:$port/'),
+    );
+    req.headers.set('Origin', 'https://stranger.example');
+    req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+    req.add(utf8.encode(_body));
+    final res = await req.close();
+    await res.drain<void>();
+    return res.statusCode;
+  } finally {
+    client.close(force: true);
+  }
+}
+
 void main() {
   test(
     'a proof resent inside the settle window yields exactly one 200, one pair_signature_replay, and one execution',
@@ -311,6 +332,21 @@ void main() {
         await held.flush();
         holders.add((holder, held));
       }
+      // حاجز التصريف الحتمي قبل الملء: رحلة ذهاب وعودة كاملة يرفضها
+      // الخادم قبل أن يسجل القبول شيئاً (أصل خارج السياسة بلا ترويسة
+      // إثبات فلا مفتاح إعادة ولا خانة حصة) — حلقة الملء شلال مهام
+      // دقيقة لا يدور فيه حدثُ مقبس، فاكتمالُ رد الرحلة يجبر حلقة
+      // الأحداث على صرف أحداث بايتات الحابسين المنزلة قبلها، فيكون
+      // إسقاطُ النسختين واقعاً منجزاً قبل أول عداد ملء قطعاً
+      final probeStatus = await _probe(port);
+      expect(
+        probeStatus,
+        403,
+        reason:
+            'the drain probe is a refusal that records nothing in the '
+            'replay stores - its completion proves both held copies '
+            'have already been projected',
+      );
       // الملء: أربع حصص اقتران × 1,024 = 4,096 إثباتاً مسوّى فريداً —
       // الرئيسي يبلغ سقفه والنسختان ما زالتا محبوستين غير مسوّتين
       final stampBase = DateTime.now().millisecondsSinceEpoch;
